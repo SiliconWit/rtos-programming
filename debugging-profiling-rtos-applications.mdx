@@ -61,9 +61,9 @@ Pre-written firmware with three deliberately planted bugs: (1) a deadlock caused
 
 A bug in a single loop is in one place: you stop there and look. An RTOS bug is in the order in which several tasks ran. The two usual tools, breakpoints and printf statements, both change that order.
 
-A breakpoint pauses the whole processor. The scheduler stops, the timer interrupts stop, and every task freezes at the same moment. A bug that needs two tasks to reach the same point within a millisecond of each other cannot be watched while both are frozen.
+A breakpoint pauses the whole processor: the scheduler and the timer interrupts stop, and every task freezes at the same moment. A bug that needs two tasks to reach the same point within a millisecond of each other cannot be watched while both are frozen.
 
-Printf is slower than it looks. The serial port sends 10 bits for each character, so at 115200 baud a 40-character line takes $40 \times 10 / 115200 \approx 3.5$ ms. With a 1 ms tick that is more than three tick periods in which the task holds the CPU or waits for the UART, and the other tasks run in a different order from the original code. A bug that disappears when you try to observe it is called a **heisenbug**: you add a printf and the fault stops, you remove it and the fault returns.
+Printf is slower than it looks. The serial port sends 10 bits for each character, so at 115200 baud a 40-character line takes $40 \times 10 / 115200 \approx 3.5$ ms. With a 1 ms tick that is more than three tick periods in which the task holds the CPU or waits for the UART, so the other tasks run in a different order. A bug that disappears when you observe it is a **heisenbug**: add a printf and the fault stops, remove it and the fault returns. The print does not fix the fault; it only moves the moment at which the tasks meet.
 
 The first bug of this lesson is of this kind. A mutex is a lock that one task at a time can hold. In a deadlock, two tasks each hold one lock and wait for the other's lock, so both wait forever. It only happens when the task switch falls between the two takes:
 
@@ -82,14 +82,14 @@ The first bug of this lesson is of this kind. A mutex is a lock that one task at
   Fix: always acquire mutexes in the same order.
 ```
 
-What you need is **trace-based debugging**. It works like the flight recorder of an aircraft: nobody stops the flight to look, the recorder notes every event, and you read it afterwards. A trace tool writes each kernel event (a task switch, a mutex take, a queue operation) with its time into a buffer in RAM. One event costs a few microseconds. The system runs at almost full speed, so the timing that causes the bug is still there, and after the bug you read which task did what and when.
+What you need is **trace-based debugging**. It works like the flight recorder of an aircraft: nobody stops the flight to look, the recorder notes every event, and you read it afterwards. A trace tool writes each kernel event (a task switch, a mutex take, a queue operation) with its time into a RAM buffer, at a few microseconds per event. The system runs at almost full speed, so the timing that causes the bug is still there, and afterwards you read which task did what and when.
 
 ## FreeRTOS Runtime Statistics
 
 <InArticleAd />
 
 
-Before you record a trace, ask a simpler question: where does the processor time go? A task that takes 90% of the CPU explains many late responses by itself. FreeRTOS can measure this. Each time it switches tasks, it reads a fast counter and adds the elapsed counts to the task that just ran. It needs three configuration macros and a hardware timer to serve as that counter.
+Before you record a trace, ask a simpler question: where does the processor time go? A task that takes 90% of the CPU explains many late responses by itself. FreeRTOS measures this: at each task switch it reads a fast counter and adds the elapsed counts to the task that just ran. It needs three configuration macros and a hardware timer as that counter.
 
 ### FreeRTOSConfig.h Settings
 
@@ -386,7 +386,7 @@ Percepio Tracealyzer is a second trace tool, with a free evaluation license. It 
 6. For snapshot mode, halt the CPU after the bug occurs, then use Tracealyzer's "Read Trace" to extract the buffer from RAM via your debugger.
 </Steps>
 
-Both tools record RTOS events with microsecond timestamps and disturb the system very little. Choose by the hardware you have. With a J-Link, SystemView is the easiest. With only an ST-Link, use Tracealyzer's snapshot mode.
+Both tools record RTOS events with microsecond timestamps and disturb the system very little. Choose by your hardware: with a J-Link, SystemView is the easiest; with only an ST-Link, use Tracealyzer's snapshot mode.
 
 ## The Bug Hunt
 

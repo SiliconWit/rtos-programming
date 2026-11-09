@@ -82,7 +82,7 @@ void vTaskB(void *pvParameters) {
 
 The `shared_counter++` statement compiles to three separate instructions on ARM: load the value from memory, add one, store the result back. Suppose the scheduler preempts (pauses) Task A between the load and the store. Task B reads the old value, adds one, and writes it back. When Task A continues, it stores its own old copy plus one, and the count from Task B is lost. After 10,000 passes of each task the counter can show 15,000 where 20,000 is correct.
 
-This is a **race condition**: the result depends on which task happens to run at which instant. The `volatile` keyword does not fix it. It only tells the compiler to read the variable from memory every time, and it does nothing about a pause between the load and the store. Disabling interrupts around every access works, but it delays every urgent interrupt. FreeRTOS has better tools: queues for passing data, and semaphores and mutexes (the subject of the lesson on synchronization) for protecting shared state.
+This is a **race condition**: the result depends on which task happens to run at which instant. The `volatile` keyword does not fix it: it only makes the compiler read the variable from memory every time, and does nothing about a pause between the load and the store. Disabling interrupts around every access works, but it delays every urgent interrupt. FreeRTOS has better tools: queues for passing data, and semaphores and mutexes (the subject of the lesson on synchronization) for protecting shared state.
 
 ## FreeRTOS Queues
 
@@ -157,7 +157,7 @@ if (xQueueReceive(xQueue, &received_value, portMAX_DELAY) == pdPASS) {
 <InArticleAd />
 
 
-The producer-consumer pattern is the most common use of queues. One task (the producer) makes data, another task (the consumer) processes it, and the queue between them is a buffer. Neither task needs to know the timing of the other. If the producer is faster for a short time, the queue holds the extra items. If the consumer is faster, it blocks until more data arrives.
+The producer-consumer pattern is the most common use of queues. The producer makes data, the consumer processes it, and the queue between them is a buffer, so neither needs to know the timing of the other. If the producer is faster for a short time, the queue holds the extra items; if the consumer is faster, it blocks until more data arrives.
 
 ```text
 ┌──────────┐    ┌──────────┐    ┌──────────┐
@@ -214,7 +214,7 @@ The consumer has no `vTaskDelay`, because `xQueueReceive` with `portMAX_DELAY` a
 <InArticleAd />
 
 
-You can calculate the queue depth. A queue that is too shallow loses data during bursts. A queue that is too deep wastes RAM and lets old data wait a long time. A queue covers only a temporary difference in speed: if the consumer is slower than the producer on average, a queue of any depth fills in the end.
+You can calculate the depth. Too shallow loses data during bursts; too deep wastes RAM and lets old data wait a long time. A queue covers only a temporary difference in speed: if the consumer is slower than the producer on average, any depth fills in the end. Like a conveyor belt with a fixed number of places, it holds a burst, but a slow packer at the end makes it fill.
 
 Example: a consumer that stops for 120 ms while the producer sends every 10 ms needs $120 / 10 = 12$ places, plus a small margin.
 
@@ -987,7 +987,7 @@ The ESP32 version differs in three ways: ESP-IDF has its own ADC and I2C drivers
      └── EVT_RAW_READY ──┘  └─ EVT_FILTERED_READY┘
 ```
 
-The queues carry the data and the event group bits carry the signal "new data is waiting". The filter task does not ask the queue again and again. It sleeps until `EVT_RAW_READY` is set, then takes everything that is in the queue.
+The queues carry the data and the event group bits carry the signal "new data is waiting". The filter task does not ask the queue again and again: it sleeps until `EVT_RAW_READY` is set, then takes everything in the queue.
 
 The display task has the lowest priority and is slow: it sends a whole frame over I2C. That does not disturb the sampling, because every 10 ms the producer preempts it and the filter follows:
 
@@ -1010,7 +1010,7 @@ A reliable monitor is built on a queue. One task only reads the sensor on a stri
 <InArticleAd />
 
 
-To understand queue sizing, break the pipeline on purpose. Make the filter task slow, so that the producer fills the raw queue faster than the filter empties it.
+Break the pipeline on purpose: make the filter task slow, so that the producer fills the raw queue faster than the filter empties it.
 
 ### Step 1: Slow Down the Filter
 

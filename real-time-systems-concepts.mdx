@@ -74,7 +74,7 @@ A missed deadline lowers quality but does not cause failure, and a late result s
 
 ### Firm Real-Time
 
-A late result is worthless but does no damage. The system discards it and continues. A sensor sample that misses its window is too old for the current control cycle, but the hardware is not harmed. A trading system that must act inside a price window is another example: a late trade is not made, and nothing else fails.
+A late result is worthless but does no damage: the system discards it and continues. A sensor sample that misses its window is too old for the current control cycle, but the hardware is not harmed. In a trading system that must act inside a price window, a late trade is not made, and nothing else fails.
 
 | Category | Missed Deadline Consequence | Example |
 |----------|----------------------------|---------|
@@ -104,9 +104,7 @@ int main(void) {
 }
 ```
 
-This is called a **super loop** (or polling loop, or bare-metal loop). It needs no operating system and works well for many applications. Its weakness is timing.
-
-The loop period is the sum of the execution times of all the functions. In the example above, one full pass takes about $2 + 8 + 0.1 + 3 = 13.1\ \text{ms}$, so the temperature sensor is read once every 13.1 ms. If you add a function that takes 5 ms, the sensor waits 18.1 ms between reads. It is like one clerk who serves four counters in turn: a slow customer at one counter delays all the others.
+This is a **super loop** (also called a polling or bare-metal loop). It needs no operating system and suits many applications, but its timing is weak. The loop period is the sum of all the execution times: $2 + 8 + 0.1 + 3 = 13.1\ \text{ms}$, so the sensor is read once every 13.1 ms. Add a function that takes 5 ms and the sensor waits 18.1 ms. It is like one clerk who serves four counters in turn: a slow customer at one counter delays all the others.
 
 ```text
   Super Loop Timing (each task blocks all others)
@@ -125,7 +123,7 @@ The loop period is the sum of the execution times of all the functions. In the e
   Loop period grew by 4 ms. Every task affected.
 ```
 
-This coupling creates **jitter**: variation in the time between one run of a function and its next run. If `update_lcd_display()` sometimes takes 8 ms and sometimes 12 ms (it redraws more on some passes), the interval between sensor reads varies by 4 ms, and so does the interval between serial reports. No function can keep a steady period of its own.
+This coupling creates **jitter**: variation in the time between one run of a function and the next. If `update_lcd_display()` takes 8 ms on some passes and 12 ms on others (it redraws more on some), the sensor interval and the serial interval both vary by 4 ms. No function keeps a steady period of its own.
 
 For a blinking LED this does not matter. A motor control loop is calculated for one fixed sample rate, and a communication protocol has narrow timing windows. There, jitter causes unstable control, corrupted data, or missed packets.
 
@@ -245,7 +243,7 @@ The toggle is still due every 1 ms, but the sensor work takes 800 us, so only 20
 <InArticleAd />
 
 
-FreeRTOS removes this coupling. It is like giving each counter its own clerk, with one manager who decides which clerk works at each moment. Each piece of work becomes a **task**, and the manager is the **scheduler**. The comparison stops here: there is still only one CPU, so only one task runs at a time, and the scheduler switches between tasks so quickly that each one keeps its own timing.
+FreeRTOS removes this coupling. It is like giving each counter its own clerk, with one manager who decides which clerk works at each moment. Each piece of work becomes a **task**, and the manager is the **scheduler**. The comparison stops here: there is still one CPU, so one task runs at a time, but the scheduler switches so quickly that each task keeps its own timing.
 
 Four terms:
 
@@ -290,7 +288,7 @@ The call to `vTaskStartScheduler()` hands control to FreeRTOS. On STM32 you call
 <InArticleAd />
 
 
-Repeat the jitter experiment with the GPIO toggle inside a FreeRTOS periodic task that uses `vTaskDelayUntil()`. `vTaskDelay()` sleeps for a duration counted from the moment it is called, so the period becomes the delay plus the time the task body took. `vTaskDelayUntil()` sleeps until a fixed time after the previous wake-up, so the period does not depend on how long the task body takes.
+Repeat the experiment with the toggle inside a FreeRTOS periodic task that uses `vTaskDelayUntil()`. `vTaskDelay()` counts from the moment it is called, so the period becomes the delay plus the time the task body took. `vTaskDelayUntil()` sleeps until a fixed time after the previous wake-up, so the period does not depend on the task body.
 
 <Tabs>
 <TabItem label="STM32 (Blue Pill)">
@@ -486,7 +484,7 @@ Now add a heavy processing task with a period of 10 ms and a WCET of 6 ms, a uti
 
 $U = 0.010 + 0.160 + 0.100 + 0.600 = 0.870$
 
-The bound for 4 tasks is 0.757. Since $0.870 > 0.757$, the utilization test **fails**. A failed test does not prove that a deadline will be missed: the test can only say "safe", never "unsafe". It is a warning. Reduce the processing time, lengthen the period, or check each task with a more exact method (response time analysis).
+The bound for 4 tasks is 0.757. Since $0.870 > 0.757$, the utilization test **fails**. A failed test does not prove a miss: it can only say "safe", never "unsafe". Here a more exact method, response time analysis, shows every deadline is still met (the report task finishes within 9.7 ms of its 20 ms). Treat a failed test as a warning: reduce the processing time, lengthen the period, or run that exact check.
 
 ## Complete Project: Jitter Measurement Rig
 
@@ -873,7 +871,7 @@ The program creates four tasks:
 
 The `task_toggle_1ms` and `task_toggle_5ms` functions both use `vTaskDelayUntil()` to keep an exact period. On each pass, a task records the time since its previous pass from a microsecond timestamp (the DWT cycle counter on STM32, a counter of CPU clock cycles, or `esp_timer_get_time()` on ESP32). It keeps the minimum, the maximum and the sum, which give the jitter and the mean period.
 
-The sensor task uses CPU time in a busy loop, in place of real measurement and filtering work. It has the lowest priority, so the scheduler preempts it whenever a toggle task is ready. The sensor task uses spare CPU time and does not change the timing of the higher-priority tasks.
+The sensor task uses CPU time in a busy loop, in place of real measurement and filtering work. At the lowest priority it is preempted whenever a toggle task is ready, so it uses only spare CPU time and does not change the timing of the higher-priority tasks.
 
 The report task prints statistics every 2 seconds. Typical output looks like:
 

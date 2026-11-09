@@ -267,7 +267,7 @@ All of this memory now appears in the linker map file, the list of every variabl
 <InArticleAd />
 
 
-You must choose each task's stack size before you know how much the task needs. Too little, and the task overflows its stack and damages the memory next to it. Too much, and you waste SRAM that other tasks need. Stack watermarking replaces the guess with a measurement.
+You must choose each task's stack size before you know how much the task needs. Too little, and the task overflows and damages the memory next to it; too much wastes SRAM that other tasks need. Stack watermarking replaces the guess with a measurement.
 
 ### How It Works
 
@@ -373,7 +373,7 @@ Set `configCHECK_FOR_STACK_OVERFLOW` to 1 in `FreeRTOSConfig.h`:
 #define configCHECK_FOR_STACK_OVERFLOW  1
 ```
 
-At every context switch (each time the kernel changes the running task), the kernel checks whether the stack pointer of the task it is leaving has passed the end of its stack. If it has, the kernel calls `vApplicationStackOverflowHook`. The check is fast, one comparison, but it looks only at that one moment. If a deep function call overflows the stack and returns before the next context switch, the stack pointer is back inside the stack: the damage is done and the check sees nothing.
+At every context switch (each time the kernel changes the running task), the kernel checks whether the stack pointer of the task it is leaving has passed the end of its stack, and if so calls `vApplicationStackOverflowHook`. The check is one fast comparison, but it sees only that moment: a deep call that overflows and returns before the next switch leaves the stack pointer back inside the stack, so the damage is done and the check sees nothing.
 
 ### Method 2: Pattern Check
 
@@ -383,7 +383,7 @@ Set `configCHECK_FOR_STACK_OVERFLOW` to 2:
 #define configCHECK_FOR_STACK_OVERFLOW  2
 ```
 
-The kernel also checks that the last 16 bytes of the stack still hold the fill pattern (`0xA5A5A5A5`). If any of them has changed, it calls the overflow hook. This catches the short overflow that Method 1 misses, because the overwritten bytes stay overwritten after the function returns. The cost is a little higher: 16 bytes compared at each context switch.
+The kernel also checks that the last 16 bytes of the stack still hold the fill pattern (`0xA5A5A5A5`), and calls the overflow hook if any has changed. This catches the short overflow that Method 1 misses, because overwritten bytes stay overwritten after the function returns. The cost is a little higher: 16 bytes compared at each context switch.
 
 ### The Overflow Hook
 

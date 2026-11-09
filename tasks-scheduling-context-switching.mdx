@@ -139,9 +139,9 @@ Every task gets its own stack: the private memory where it keeps its local varia
 <InArticleAd />
 
 
-FreeRTOS uses a priority-based preemptive scheduler by default. The rule: the highest-priority task in the Ready state always gets the CPU. If a higher-priority task becomes Ready while a lower-priority task is Running, the scheduler preempts the lower-priority task. To preempt is to stop a task at once, without its agreement, and give the CPU to another task.
+FreeRTOS uses a priority-based preemptive scheduler by default. The rule: the highest-priority Ready task always gets the CPU. When a higher-priority task becomes Ready, the scheduler preempts the Running one: it stops that task at once, without its agreement, and gives the CPU to the other.
 
-Preemption can happen at any point in the lower-priority task's code. That task does not need to reach a blocking call. The scheduler stops it, saves its context (the contents of the CPU registers, the processor's small working memory), and switches to the new task.
+This can happen at any point in the lower task's code, not only at a blocking call. The scheduler saves its context (the contents of the CPU registers, the processor's small working memory) and switches.
 
 The idle task is created by FreeRTOS itself at priority 0, the lowest priority. It runs whenever no other task is Ready. It frees the memory of deleted tasks and can put the processor into low-power sleep through the idle hook.
 
@@ -207,7 +207,7 @@ Time slicing is controlled by a configuration macro:
   alternates every tick (1 ms slice).
 ```
 
-When enabled, the tick interrupt (SysTick on Cortex-M) checks at every tick whether another task of the same priority is Ready. If so, a context switch occurs. If disabled, a running task continues until it blocks or is preempted by a higher-priority task, even if equal-priority tasks are Ready.
+When enabled, the tick interrupt (SysTick on Cortex-M) checks at every tick for another Ready task of the same priority and switches to it if there is one. When disabled, a running task continues until it blocks or a higher-priority task preempts it, even if equal-priority tasks are Ready.
 
 In the traffic light project the light cycle task and the button poll task share priority 1, but you will not see time slicing: each is Blocked almost all the time, and time slicing acts only while both are Ready together.
 
@@ -230,7 +230,7 @@ A context switch saves the CPU registers of one task and restores those of anoth
 5. PendSV loads the new task's saved registers from its stack, updates the stack pointer, and returns from exception. The hardware restores the remaining registers automatically.
 </Steps>
 
-The whole switch takes about 5 to 15 microseconds on the STM32F103 at 72 MHz. Most applications can ignore this cost. It matters if you switch thousands of times per second or have very tight timing requirements.
+The whole switch takes about 5 to 15 microseconds on the STM32F103 at 72 MHz. Most applications can ignore this; it matters if you switch thousands of times per second or have very tight timing. Think of it as a bookmark: the task's place is written into its own stack, and the next task opens at its own mark.
 
 ```
 SysTick fires (every 1 ms)
@@ -894,15 +894,15 @@ Follow what happens when the emergency button is pressed during a green light ph
 **Initial state:** The light cycle task (priority 1) is Blocked in its green phase `vTaskDelay(3000)`. The pedestrian task (priority 2) and emergency task (priority 3) are both Blocked, waiting on `xTaskNotifyWait()`. The button poll task (priority 1) is Blocked on its 50 ms delay.
 
 <Steps>
-1. The button poll task wakes from its 50 ms delay. Since it shares priority 1 with the light cycle task (which is currently Blocked in `vTaskDelay`), the button poll task enters Running state and checks the GPIO pins.
+1. The button poll task wakes from its 50 ms delay. It shares priority 1 with the light cycle task, which is Blocked in `vTaskDelay`, so the poll task runs and checks the GPIO pins.
 
 2. The poll task detects the emergency button is pressed and calls `xTaskNotify(xEmergencyHandle, ...)`. This moves the emergency task from Blocked to Ready.
 
-3. The emergency task (priority 3) is now the highest-priority Ready task. The scheduler immediately preempts the button poll task (priority 1). This preemption happens inside the `xTaskNotify()` call itself, because the kernel detects that a higher-priority task just became Ready.
+3. The emergency task (priority 3) is now the highest-priority Ready task, so the scheduler preempts the button poll task (priority 1) at once, inside the `xTaskNotify()` call itself.
 
 4. The emergency task enters Running state. It suspends the light cycle task and the pedestrian task, then takes control of the LEDs to begin flashing red.
 
-5. During the 10-second emergency flash, the emergency task alternates between Running (setting LEDs) and Blocked (during its 250 ms delays). While the emergency task is Blocked in `vTaskDelay()`, the button poll task runs briefly to check buttons, but both the light cycle and pedestrian tasks remain Suspended and cannot execute regardless of their priority.
+5. During the 10-second flash, the emergency task alternates between Running (setting LEDs) and Blocked (its 250 ms delays). While it is Blocked, the button poll task runs briefly to check buttons, but the light cycle and pedestrian tasks stay Suspended, whatever their priority.
 
 6. After the flash sequence completes, the emergency task resumes the pedestrian and light cycle tasks. The emergency task then loops back to `xTaskNotifyWait()` and enters the Blocked state.
 

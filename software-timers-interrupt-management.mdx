@@ -117,7 +117,7 @@ The ISR still needs a way to signal a task. For this, every blocking FreeRTOS fu
 | `xTimerStart()` | `xTimerStartFromISR()` |
 | `xTimerReset()` | `xTimerResetFromISR()` |
 
-All FromISR functions share one pattern. The signal may wake a task that is more urgent than the task the interrupt stopped. The kernel reports this through a flag: you pass a pointer to a `BaseType_t` variable (the parameter `pxHigherPriorityTaskWoken`), and the kernel sets it to `pdTRUE` if such a task is now ready. At the end of the ISR you pass the flag to `portYIELD_FROM_ISR()`, which asks for a context switch (a change of the running task) as soon as the ISR returns:
+All FromISR functions share one pattern. The signal may wake a task more urgent than the one the interrupt stopped. You pass a pointer to a `BaseType_t` flag (the parameter `pxHigherPriorityTaskWoken`), the kernel sets it to `pdTRUE` if such a task is now ready, and at the end of the ISR you pass the flag to `portYIELD_FROM_ISR()`, which asks for a context switch (a change of the running task) as soon as the ISR returns:
 
 ```c
 void EXTI0_IRQHandler(void) {
@@ -171,7 +171,7 @@ void vButtonHandlerTask(void *pvParameters) {
 }
 ```
 
-A binary semaphore suits this pattern because it remembers one signal. If the button is pressed again while the handler task is busy, the semaphore stays "given", and the task wakes again as soon as it tries to take it. The signal is not lost. Several fast presses become one event, which is what you want for a button. For events that must all be counted, use a counting semaphore or a queue.
+A binary semaphore suits this pattern because it remembers one signal: a press while the handler task is busy leaves the semaphore "given", and the task wakes again as soon as it tries to take it. Several fast presses become one event, which is what you want for a button. For events that must all be counted, use a counting semaphore or a queue.
 
 ## Critical Sections
 
@@ -394,11 +394,11 @@ Debouncing means reporting one press for the whole burst. A one-shot software ti
 
 2. The ISR resets a one-shot software timer to 50 ms.
 
-3. If more bounces arrive (they will), each one resets the same timer back to 50 ms. The timer never expires during the bouncing period.
+3. Each further bounce (there will be several) resets the same timer to 50 ms, so it never expires while the contacts bounce.
 
-4. Once the bouncing stops, 50 ms of silence passes, and the timer fires its callback.
+4. After 50 ms with no bounce, the timer fires its callback.
 
-5. The callback reads the pin. If the button is still pressed, it records one valid press. If the button is released, the event was a short disturbance and is ignored.
+5. The callback reads the pin. Still pressed: it records one valid press. Released: the event was a short disturbance and is ignored.
 </Steps>
 
 ```c

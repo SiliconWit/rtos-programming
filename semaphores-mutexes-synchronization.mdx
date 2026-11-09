@@ -65,7 +65,7 @@ I2C is a shared bus: two wires, SDA for data and SCL for the clock, that connect
 <Steps>
 1. **Task A begins an I2C read.** It sends a START condition, sends the address of the sensor (0x76 for the BME280), and begins to receive the first data byte.
 
-2. **The scheduler preempts Task A.** A higher-priority task becomes ready, or the time slice of Task A ends. Task A is paused in the middle of a read of several bytes, and the bus is left in the middle of a transfer.
+2. **The scheduler preempts Task A.** A higher-priority task becomes ready, or the time slice of Task A ends, and the bus is left in the middle of a read of several bytes.
 
 3. **Task B starts its own I2C read.** The I2C driver sends a new START condition on the same bus. The sensor was in the middle of its answer to Task A and now sees a START it did not expect. It may release SDA, hold SDA low, or ignore the new address.
 
@@ -87,7 +87,7 @@ I2C is a shared bus: two wires, SDA for data and SCL for the clock, that connect
 
 This is not rare. With three tasks reading at different rates (500 ms, 1000 ms, 2000 ms), collisions happen within seconds. The symptoms come and go: the temperature reads -40 C, or the humidity jumps to 255%, or the I2C bus stops completely until the power is switched off and on.
 
-The solution is to let only one task use the I2C bus at a time. FreeRTOS has several synchronization primitives for this: kernel objects that make one task wait for another. Each fits a different situation.
+The solution is to let only one task use the I2C bus at a time. FreeRTOS has several synchronization primitives for this (kernel objects that make one task wait for another), each for a different situation.
 
 ```text
   Mutex-Protected I2C Access
@@ -242,7 +242,7 @@ void vReleaseBuffer(uint8_t *pucBuffer)
 }
 ```
 
-When a task calls `pucAllocateBuffer`, the counting semaphore blocks it if all five buffers are in use. When another task releases a buffer, the semaphore count increments and the blocked task wakes up.
+If all five buffers are in use, `pucAllocateBuffer` blocks; when a buffer is released, the count rises and the blocked task wakes. The count is like the free-places board at a car park gate: it knows how many places are free, not which ones, so the in-use table is still needed.
 
 ## Mutexes
 
@@ -309,9 +309,9 @@ All three share one I2C bus protected by a mutex.
 
 2. **vTempTask (high priority) wakes up** because 500 ms have passed. It tries to take the lock but cannot, because vPressureTask holds it. vTempTask blocks.
 
-3. **vHumidityTask (medium priority) wakes up.** It does not need the lock yet: it is doing calculations. Its priority is higher than that of vPressureTask, so it preempts the low-priority task.
+3. **vHumidityTask (medium priority) wakes up.** It needs no lock, only calculation, and its priority is higher than that of vPressureTask, so it preempts the low-priority task.
 
-4. **vPressureTask cannot run.** It still holds the lock, but vHumidityTask is using all the CPU time. vTempTask, the highest-priority task, stays blocked because the lock is still held.
+4. **vPressureTask cannot run.** It still holds the lock, but vHumidityTask uses all the CPU time, so vTempTask, the highest-priority task, stays blocked.
 
 5. **The high-priority task waits behind the medium-priority task.** This is priority inversion: the order of the priorities has been reversed. If vHumidityTask runs for a long time, vTempTask misses its 500 ms deadline.
 </Steps>
@@ -1276,7 +1276,7 @@ Mode: Deadlock Demo (two mutexes, opposite acquisition order)
 [HUMID ] TIMEOUT waiting for I2C mutex! Possible deadlock.
 ```
 
-Both tasks detect the deadlock through their 5-second timeouts and print a warning (the tick values are approximate). Each task then retries at once, the two collide again, and the same messages repeat every 5 seconds. Without the timeout (using `portMAX_DELAY` instead), both tasks would block forever, serial output would stop, and only a watchdog reset or power cycle would recover the system.
+Both tasks detect the deadlock through their 5-second timeouts and print a warning (the tick values are approximate). Each retries at once, they collide again, and the messages repeat every 5 seconds: the timeout reveals the deadlock but does not remove it. With `portMAX_DELAY` in place of the timeout, both tasks would block forever, serial output would stop, and only a watchdog reset or power cycle would recover the system.
 
 ### The Fix: Consistent Lock Ordering
 
@@ -1298,7 +1298,7 @@ xSemaphoreGive(xDisplayMutex);
 xSemaphoreGive(xI2CMutex);
 ```
 
-With one order for all tasks, the circle cannot form. If Task A holds the I2C mutex and Task B wants it, Task B blocks on the I2C mutex. It never reaches the display mutex, so it cannot hold something that Task A needs.
+With one order for all tasks, the circle cannot form: while Task A holds the I2C mutex, Task B blocks on it and never reaches the display mutex, so it holds nothing that Task A needs.
 
 ## Project Structure
 

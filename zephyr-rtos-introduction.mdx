@@ -303,7 +303,7 @@ In detail, `west build` does this:
 
 In the FreeRTOS traffic light, the line `#define LED_RED_PIN 0` and the register code around it tie the program to one chip and one pin. Move the LED, or change the chip, and you edit C code in many places.
 
-Devicetree separates the two. It is a text file that describes the hardware, in the way a wiring list describes a control panel: the program says "red lamp", and the list says which terminal the red lamp is on. Rewire the panel and you change the list, not the program. The idea comes from the Linux kernel. The build compiles the description (a `.dts` file) into C macros, and your code uses the macros. On another board you write another description, and the C code stays the same.
+Devicetree separates the two. It is a text file that describes the hardware, in the way a wiring list describes a control panel: the program says "red lamp", and the list says which terminal the red lamp is on. Rewire the panel and you change the list, not the program. The idea comes from the Linux kernel. The build compiles the description (a `.dts` file) into C macros that your code uses, so another board needs another description and the same C code.
 
 ### Base DTS and Overlays
 
@@ -367,7 +367,7 @@ Each block in braces is a node and describes one piece of hardware (`led_red` is
 - `gpios` gives the connection: the port (`&gpioa`), the pin number (`0`), and flags. `GPIO_ACTIVE_HIGH` means the LED is on when the pin is high. The buttons are `GPIO_ACTIVE_LOW`: pressed means the pin is low.
 - The `aliases` block gives each node a short name that does not depend on the board.
 
-Your C code asks for `DT_ALIAS(led_red)` and never names a pin. (A hyphen in an alias, `led-red`, is written as an underscore in C.) For another board you write another overlay with other pins, and the C code compiles unchanged.
+Your C code asks for `DT_ALIAS(led_red)` and never names a pin. (A hyphen in an alias, `led-red`, is written as an underscore in C.) Another board gets another overlay; the C code compiles unchanged.
 
 ### Accessing Devicetree in C
 
@@ -383,7 +383,7 @@ static const struct gpio_dt_spec led_red = GPIO_DT_SPEC_GET(LED_RED_NODE, gpios)
 static const struct gpio_dt_spec btn_ped = GPIO_DT_SPEC_GET(BTN_PED_NODE, gpios);
 ```
 
-The `gpio_dt_spec` structure holds the port, the pin number, and the flags together, and you pass it to the GPIO functions. If the node does not exist (a wrong alias name, a missing overlay), the build fails with an error. The program can never run with a wrong pin by accident.
+The `gpio_dt_spec` structure holds the port, the pin number, and the flags together, and you pass it to the GPIO functions. If the node does not exist (a wrong alias name, a missing overlay), the build fails with an error, so the program never runs with a missing pin definition.
 
 ## Kconfig (prj.conf)
 
