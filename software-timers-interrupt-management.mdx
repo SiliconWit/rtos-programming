@@ -25,12 +25,12 @@ import { Card, CardGrid, Badge, Steps, LinkButton, FileTree } from '@astrojs/sta
 
 import RtosProgrammingComments from '../../../../components/rtos-programming/RtosProgrammingComments.astro';
 
-Buttons bounce. Interrupts fire at unpredictable times. And if you accidentally call a blocking function inside an ISR, your entire system locks up with no error message. These three facts make interrupt management one of the trickiest parts of RTOS programming. In this lesson you will build a four-button input system that handles all of these problems correctly. Hardware interrupts trigger short ISR handlers that notify tasks using ISR-safe APIs, software timers debounce the button signals, and critical sections protect any shared data. Each button controls a different LED pattern, and you will see exactly what happens when you break the rules on purpose. #FreeRTOS #Interrupts #SoftwareTimers
+An operator presses a button once and the machine counts five presses. Or the device freezes with no error message, because one line of code waited inside an interrupt service routine (ISR), the short function that the processor runs when a hardware event arrives. Both faults come from the same place: the meeting point of hardware interrupts and the RTOS. In this lesson you build a four-button input system that handles it correctly. Each ISR stays short and passes the work to a task, software timers remove the contact bounce of the buttons, and critical sections protect the shared data. You also break the rules on purpose and see what happens. #FreeRTOS #Interrupts #SoftwareTimers
 
 ## What We Are Building
 
 <Card title="Debounced Multi-Button Input System" icon="star">
-Four push buttons connected to GPIO interrupts. Each ISR uses xSemaphoreGiveFromISR() to wake a handler task without blocking. FreeRTOS software timers implement a 50 ms debounce window for each button. A pattern task reads the debounced button states and drives four LEDs with different blink patterns. Critical sections protect a shared configuration structure that both the button handler and pattern task access.
+Four push buttons, each connected to a GPIO interrupt. Each ISR restarts a 50 ms FreeRTOS software timer and calls xSemaphoreGiveFromISR() to wake a handler task. Neither call waits. When a timer expires, the contacts have stopped bouncing, and its callback records the press. A pattern task reads the recorded presses and drives four LEDs with different blink patterns. Critical sections protect the shared structure that the timer callback writes and the pattern task reads.
 </Card>
 
 **Project specifications:**
@@ -62,11 +62,16 @@ Four push buttons connected to GPIO interrupts. Each ISR uses xSemaphoreGiveFrom
 <InArticleAd />
 
 
-An interrupt service routine must finish quickly. The hardware freezes the normal program flow, saves context to the stack, and jumps into your ISR. While your ISR is running, no other interrupt of equal or lower priority can fire, and the RTOS scheduler cannot perform a context switch. If your ISR takes too long, you miss other interrupts, starve tasks, and destroy real-time guarantees.
+An ISR must finish quickly, because everything else waits for it. Think of a shop assistant who answers the telephone while serving a customer. If the assistant only writes down the caller's number and returns, the customer hardly notices. If the assistant handles the whole call, the queue at the counter stops.
 
-On ARM Cortex-M processors (including the STM32F103 on the Blue Pill), the situation is even more constrained. The processor enters Handler mode during an ISR. The FreeRTOS scheduler relies on the PendSV and SysTick exceptions to switch tasks, and both of these run at the lowest interrupt priority. If your ISR blocks or loops waiting for something, PendSV never gets a chance to run, and the scheduler is locked out completely.
+The processor works the same way. On an interrupt it stops the running task, saves its registers on the stack, and jumps into your ISR. While your ISR runs:
 
-This means you **cannot** call any FreeRTOS function that might block from inside an ISR:
+- no interrupt of equal or lower priority can start, so their events wait or are lost;
+- the scheduler cannot switch tasks, so no task runs, however urgent it is.
+
+On ARM Cortex-M processors (including the STM32F103 on the Blue Pill) the reason is visible in the hardware. FreeRTOS switches tasks inside two interrupts of its own, PendSV and SysTick, and it gives both the lowest interrupt priority. They cannot run until your ISR returns.
+
+A task that must wait (for a queue, a semaphore, a delay) **blocks**: the scheduler puts it to sleep and runs another task. An ISR is not a task, so there is nothing to put to sleep. This means you **cannot** call any FreeRTOS function that might block from inside an ISR:
 
 ```c
 /* ALL OF THESE WILL HANG THE SYSTEM IF CALLED FROM AN ISR */
@@ -76,7 +81,9 @@ vTaskDelay(pdMS_TO_TICKS(10));                /* Blocks for 10 ms */
 xEventGroupWaitBits(grp, bits, ...);          /* Blocks until bits set */
 ```
 
-The kernel detects some of these violations through `configASSERT`, but only if you have assertions enabled. Without them, the system simply freezes with no indication of what went wrong.
+The kernel detects some of these errors through `configASSERT`, a check that stops the program when a condition is false, but only if you have enabled it. Without it, the system freezes and shows nothing.
+
+The solution is **deferred interrupt processing**. To defer is to leave for later: the ISR does the minimum (it acknowledges the hardware and signals a task) and returns. A normal FreeRTOS task then does the real work, at task priority, where waiting is allowed.
 
 ```text
   Deferred Interrupt Processing
@@ -86,21 +93,19 @@ The kernel detects some of these violations through `configASSERT`, but only if 
   Button ──IRQ──► Ack interrupt
                   Give semaphore ─► Wake from block
                   Return             Read GPIO
-                  (< 1 us)           Debounce logic
+                  (few us)           Debounce logic
                                      Update LEDs
                                      Log event
                                      (runs at task
                                       priority)
 ```
 
-The solution is **deferred interrupt processing**: the ISR does the absolute minimum (acknowledge the hardware, signal a task) and returns immediately. A regular FreeRTOS task picks up where the ISR left off and does the actual work.
-
 ## ISR-Safe API Calls
 
 <InArticleAd />
 
 
-Every blocking FreeRTOS function has a counterpart that is safe to call from an ISR. These "FromISR" variants never block. They either succeed immediately or return an error code.
+The ISR still needs a way to signal a task. For this, every blocking FreeRTOS function has a second version whose name ends in `FromISR`. These versions never block. They succeed at once or return an error code.
 
 | Regular API | ISR-Safe Variant |
 |-------------|------------------|
@@ -109,27 +114,10 @@ Every blocking FreeRTOS function has a counterpart that is safe to call from an 
 | `xQueueReceive()` | `xQueueReceiveFromISR()` |
 | `xTaskNotifyGive()` | `vTaskNotifyGiveFromISR()` |
 | `xEventGroupSetBits()` | `xEventGroupSetBitsFromISR()` |
-| `xTimerStartFromISR()` | `xTimerStartFromISR()` |
-| `xTimerResetFromISR()` | `xTimerResetFromISR()` |
+| `xTimerStart()` | `xTimerStartFromISR()` |
+| `xTimerReset()` | `xTimerResetFromISR()` |
 
-```text
-  Timer Service Task Architecture
-  ────────────────────────────────────────
-  App Code          Timer Queue        Timer Task
-  ────────          ───────────        ──────────
-  xTimerStart() ──► ┌─────────┐
-  xTimerStop()  ──► │ command  │ ──► Process cmd
-  xTimerReset() ──► │ queue    │     Call callback
-                    └─────────┘     (timer context,
-                                     not ISR context)
-
-  Timer callbacks run in the Timer Service Task
-  at configTIMER_TASK_PRIORITY. They must not
-  block, but they CAN call regular (non-ISR)
-  FreeRTOS APIs.
-```
-
-All FromISR functions share a common pattern. They accept a pointer to a `BaseType_t` variable called `pxHigherPriorityTaskWoken`. The kernel sets this variable to `pdTRUE` if the API call unblocked a task with a higher priority than the currently running task. After your ISR finishes its work, you check this flag and call `portYIELD_FROM_ISR()` to request an immediate context switch:
+All FromISR functions share one pattern. The signal may wake a task that is more urgent than the task the interrupt stopped. The kernel reports this through a flag: you pass a pointer to a `BaseType_t` variable (the parameter `pxHigherPriorityTaskWoken`), and the kernel sets it to `pdTRUE` if such a task is now ready. At the end of the ISR you pass the flag to `portYIELD_FROM_ISR()`, which asks for a context switch (a change of the running task) as soon as the ISR returns:
 
 ```c
 void EXTI0_IRQHandler(void) {
@@ -146,27 +134,14 @@ void EXTI0_IRQHandler(void) {
 }
 ```
 
-Without `portYIELD_FROM_ISR`, the woken task would not run until the next SysTick interrupt, adding up to one full tick period of latency. With the yield request, the context switch happens immediately when the ISR returns.
+Without `portYIELD_FROM_ISR`, the woken task does not run until the next SysTick interrupt, which can be one full tick period later (1 ms at a 1 kHz tick). With it, the switch happens when the ISR returns.
 
 ## Deferred Interrupt Processing
 
 <InArticleAd />
 
 
-The deferred processing pattern splits interrupt handling into two parts: a short ISR that signals, and a task that does the real work.
-
-```
-Hardware              ISR                  Handler Task
-   │                   │                       │
-   │──interrupt──────>│                       │ (blocked on semaphore)
-   │                   │──GiveFromISR()──────>│
-   │                   │──YIELD_FROM_ISR()    │
-   │                   │<─return──────────────│ (wakes up)
-   │                   │                       │──process event
-   │                   │                       │──take semaphore (block)
-```
-
-Here is the complete flow for a single button:
+Here is the complete pattern for a single button: a short ISR that signals, and a handler task that sleeps on a semaphore until the signal comes.
 
 ```c
 /* Binary semaphore for deferred processing */
@@ -196,14 +171,14 @@ void vButtonHandlerTask(void *pvParameters) {
 }
 ```
 
-A binary semaphore works perfectly for this pattern because it latches. If the button is pressed multiple times while the handler task is busy, the semaphore simply stays "given." The handler task processes one event, takes the semaphore again, and if more presses occurred it wakes up immediately. No presses are lost, though rapid presses are coalesced into one event, which is actually desirable for buttons.
+A binary semaphore suits this pattern because it remembers one signal. If the button is pressed again while the handler task is busy, the semaphore stays "given", and the task wakes again as soon as it tries to take it. The signal is not lost. Several fast presses become one event, which is what you want for a button. For events that must all be counted, use a counting semaphore or a queue.
 
 ## Critical Sections
 
 <InArticleAd />
 
 
-When a task and an ISR both access the same data, you need a way to prevent the ISR from firing in the middle of a task's read-modify-write operation. Mutexes do not work here because an ISR cannot take a mutex (it would block). FreeRTOS provides critical sections for this purpose.
+A line such as `press_count++` is three steps for the processor: read the value, add one, write it back. If an interrupt changes the same variable between the read and the write, the task writes back an old value and one update is lost. A mutex cannot prevent this, because an ISR cannot take a mutex (it would block). FreeRTOS provides critical sections instead: a short piece of code during which interrupts are held off.
 
 ```c
 /* Shared structure accessed by both a task and ISRs */
@@ -234,9 +209,9 @@ uint8_t get_active_pattern(void) {
 }
 ```
 
-`taskENTER_CRITICAL()` disables all interrupts up to and including `configMAX_SYSCALL_INTERRUPT_PRIORITY`. Interrupts with a priority numerically lower than this threshold (meaning higher urgency on Cortex-M) are not disabled and can still fire. This is important for very high-priority interrupts like motor control or safety shutdown handlers that must never be delayed.
+`taskENTER_CRITICAL()` holds off every interrupt up to an urgency limit, `configMAX_SYSCALL_INTERRUPT_PRIORITY`. Interrupts more urgent than the limit still run. This keeps a motor control or safety shutdown interrupt from ever being delayed. The section on interrupt priority below shows how the limit is set.
 
-Critical sections are **reference counted**, so they nest safely:
+Critical sections are counted, so one can sit inside another:
 
 ```c
 taskENTER_CRITICAL();       /* nesting depth = 1 */
@@ -248,9 +223,9 @@ taskENTER_CRITICAL();       /* nesting depth = 1 */
 taskEXIT_CRITICAL();        /* nesting depth = 0, interrupts re-enabled */
 ```
 
-The golden rule: keep critical sections as short as possible. Every tick spent inside a critical section is a tick where no other interrupt can fire and no task can be scheduled. Copy the data you need into local variables, exit the critical section, then do the heavy processing on the local copies.
+Keep every critical section as short as possible, for the same reason an ISR must be short: while it lasts, the masked interrupts wait and no task can be scheduled. Copy the data you need into local variables, leave the critical section, then do the long work on the copies.
 
-For ISR context, use the ISR variants:
+Inside an ISR, use the FromISR versions:
 
 ```c
 void some_isr(void) {
@@ -268,9 +243,9 @@ void some_isr(void) {
 <InArticleAd />
 
 
-ARM Cortex-M priority numbering is backwards compared to what most people expect. A **lower** priority number means a **higher** urgency. Priority 0 is the highest priority interrupt on the system, and priority 15 (on a 4-bit priority implementation like the STM32F103) is the lowest.
+ARM Cortex-M numbers interrupt priorities in the opposite direction to FreeRTOS task priorities. A **lower** number means a **higher** urgency. Priority 0 is the most urgent interrupt in the system, and priority 15 is the least urgent (the STM32F103 has 4 priority bits, so 16 levels).
 
-FreeRTOS defines a threshold in `FreeRTOSConfig.h`:
+FreeRTOS must know which interrupts it is allowed to hold off. You tell it with a threshold in `FreeRTOSConfig.h`:
 
 ```c
 /* STM32F103 uses 4 priority bits (values 0 to 15) */
@@ -285,10 +260,10 @@ This threshold divides all interrupts into two groups:
 
 | Priority Range | Behavior |
 |----------------|----------|
-| 0 to 4 (above threshold) | Cannot call any FreeRTOS API. These interrupts are never disabled by critical sections or the scheduler. Use for ultra-low-latency handlers (motor control, safety). |
-| 5 to 15 (at or below threshold) | Can safely call FromISR functions. These are masked during critical sections. |
+| 0 to 4 (more urgent than the threshold) | Cannot call any FreeRTOS function. Critical sections and the scheduler never hold these interrupts off. Use them for handlers that cannot wait (motor control, safety). |
+| 5 to 15 (at the threshold or less urgent) | Can call FromISR functions. They are held off during critical sections. |
 
-A common mistake is setting a GPIO interrupt to priority 2 and then calling `xSemaphoreGiveFromISR` from it. The interrupt fires during a critical section, the kernel's internal data structures are in an inconsistent state, and the system crashes. Always verify that any interrupt calling FreeRTOS APIs has a priority number **greater than or equal to** `configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY`.
+A common mistake is to set a GPIO interrupt to priority 2 and then call `xSemaphoreGiveFromISR` from it. The kernel uses critical sections to protect its own lists of tasks. A priority 2 interrupt can arrive in the middle of one, find those lists half updated, and crash the system. Check that every interrupt that calls a FreeRTOS function has a priority number **greater than or equal to** `configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY`.
 
 On the STM32, you set interrupt priority like this:
 
@@ -311,7 +286,21 @@ Level 1 is the default for most GPIO interrupts and is compatible with FreeRTOS 
 <InArticleAd />
 
 
-A software timer lets you schedule a function to run after a specified delay, without creating a dedicated task for the timing. Software timers are managed by the **timer service task** (also called the timer daemon), which FreeRTOS creates automatically when you use any timer API.
+Many small jobs only need "run this function 50 ms from now" or "run it every second". Giving each job its own task costs a stack of several hundred bytes each. A software timer does the same with one shared task: you name a function (the callback) and a delay, and FreeRTOS calls the function when the delay has passed.
+
+The shared task is the **timer service task** (also called the timer daemon). FreeRTOS creates it when the scheduler starts, if `configUSE_TIMERS` is 1. Your code does not touch the timers directly. Each call such as `xTimerStart()` puts a command in a queue, and the timer service task carries it out:
+
+```text
+  Timer Service Task Architecture
+  ────────────────────────────────────────
+  App Code          Timer Queue        Timer Task
+  ────────          ───────────        ──────────
+  xTimerStart() ──► ┌─────────┐
+  xTimerStop()  ──► │ command  │ ──► Process cmd
+  xTimerReset() ──► │ queue    │     Call callback
+                    └─────────┘     (task context,
+                                     not ISR context)
+```
 
 ### Creating a Timer
 
@@ -365,11 +354,11 @@ xTimerStop(xDebounceTimer, portMAX_DELAY);
 xTimerChangePeriod(xDebounceTimer, pdMS_TO_TICKS(100), portMAX_DELAY);
 ```
 
-The second parameter on each of these calls is a block time. Timer commands are sent to the timer service task via a command queue. If the queue is full, the calling task blocks for up to this duration. In practice, with a reasonable `configTIMER_QUEUE_LENGTH` (10 is a good default), the queue is almost never full.
+The last parameter of each call is a block time: if the command queue is full, the calling task waits up to this long for a free place. With a `configTIMER_QUEUE_LENGTH` of 10 the queue is almost never full.
 
 ### Timer Service Task Configuration
 
-The timer callback runs inside the timer service task, not inside the task that created the timer, and not in ISR context. This means callbacks can call any FreeRTOS API, but they must not block for long because all timer callbacks share the same task. A callback that calls `vTaskDelay(1000)` would delay every other timer callback by one second.
+A timer callback runs inside the timer service task, not inside the task that created the timer, and not in an ISR. So a callback can call the normal FreeRTOS functions. But all callbacks share that one task, so a callback must not wait: one that calls `vTaskDelay(pdMS_TO_TICKS(1000))` makes every other timer callback up to one second late.
 
 ```c
 /* FreeRTOSConfig.h */
@@ -379,16 +368,26 @@ The timer callback runs inside the timer service task, not inside the task that 
 #define configTIMER_TASK_STACK_DEPTH     256  /* Stack words for timer task */
 ```
 
-Set `configTIMER_TASK_PRIORITY` high enough that timer callbacks run promptly. If the timer task priority is lower than a CPU-bound application task, timer callbacks could be delayed indefinitely.
+Set `configTIMER_TASK_PRIORITY` high enough that callbacks run on time. If it is lower than an application task that never sleeps, the callbacks may never run.
 
 ## Debouncing with Software Timers
 
 <InArticleAd />
 
 
-Mechanical push buttons do not produce a clean transition. When you press or release a button, the metal contacts bounce for 5 to 50 ms, generating a burst of rapid on/off transitions. A GPIO interrupt configured on a rising edge will fire dozens of times for a single press.
+A mechanical push button does not close cleanly. When you press or release it, the metal contacts bounce for 5 to 50 ms and the pin switches on and off many times. A GPIO interrupt set to the rising edge fires on every one of those edges, so one press can look like dozens.
 
-The software timer approach handles this elegantly:
+```text
+  One press, as the pin sees it
+
+  Pin      ┌┐ ┌┐  ┌─────────────────────────
+       ────┘└─┘└──┘
+           │ bounce │
+  Edges    ▲  ▲   ▲   each edge restarts the timer
+  Timer               └────── 50 ms ──────┤ callback
+```
+
+Debouncing means reporting one press for the whole burst. A one-shot software timer does this by waiting until the pin has been quiet for 50 ms:
 
 <Steps>
 1. The first bounce triggers the GPIO interrupt.
@@ -399,7 +398,7 @@ The software timer approach handles this elegantly:
 
 4. Once the bouncing stops, 50 ms of silence passes, and the timer fires its callback.
 
-5. The callback reads the current GPIO state. If the button is still pressed, it registers a valid press. If the button has been released, it was a brief glitch and gets ignored.
+5. The callback reads the pin. If the button is still pressed, it records one valid press. If the button is released, the event was a short disturbance and is ignored.
 </Steps>
 
 ```c
@@ -427,7 +426,7 @@ void vDebounceCallback(TimerHandle_t xTimer) {
 }
 ```
 
-This is far more reliable than a simple delay in the ISR (which you cannot do anyway) or a flag-based polling approach that wastes CPU cycles.
+A delay inside the ISR is not allowed, and a task that reads the pin in a loop uses processor time when nothing happens. The timer costs nothing between presses.
 
 ## Circuit Connections
 
@@ -471,7 +470,7 @@ This is far more reliable than a simple delay in the ISR (which you cannot do an
 
 3. Verify that all components share a common ground with the microcontroller.
 
-4. Double-check that button GPIO pins are not conflicting with SWD/JTAG debug pins on the Blue Pill. PA0 through PA3 are safe. Avoid PA13 and PA14.
+4. Double-check that button GPIO pins are not conflicting with SWD/JTAG debug pins on the Blue Pill. PA0 through PA3 are safe. Avoid PA13 and PA14 (SWD). PB3 and PB4 are JTAG pins after reset, so the firmware disables JTAG (SWD stays active) before it uses them for LEDs.
 </Steps>
 
 ## Complete Project: Debounced Multi-Button System
@@ -479,7 +478,7 @@ This is far more reliable than a simple delay in the ISR (which you cannot do an
 <InArticleAd />
 
 
-This is the full application. Four GPIO interrupts each reset a one-shot debounce timer. When a timer expires, its callback reads the final button state and updates a shared configuration structure. A pattern task reads the configuration and drives four LEDs with different blink patterns. Critical sections protect every access to the shared state.
+This is the full application. Each of the four GPIO interrupts restarts a one-shot debounce timer. When a timer expires, its callback reads the settled button state and updates the shared structure. A pattern task reads the structure and drives four LEDs. Critical sections protect every access to the shared state.
 
 <Tabs>
 <TabItem label="STM32 Blue Pill">
@@ -542,7 +541,11 @@ static void gpio_init_buttons(void) {
 }
 
 static void gpio_init_leds(void) {
-    RCC->APB2ENR |= RCC_APB2ENR_IOPBEN;
+    RCC->APB2ENR |= RCC_APB2ENR_IOPBEN | RCC_APB2ENR_AFIOEN;
+
+    /* PB3 and PB4 are JTAG pins (JTDO, NJTRST) after reset.
+       Disable JTAG but keep SWD so they work as normal GPIO. */
+    AFIO->MAPR = (AFIO->MAPR & ~AFIO_MAPR_SWJ_CFG) | AFIO_MAPR_SWJ_CFG_JTAGDISABLE;
 
     /* PB0, PB1 via CRL */
     GPIOB->CRL &= ~(0xF << (0 * 4));
@@ -828,6 +831,9 @@ typedef struct {
 
 static volatile ButtonState_t shared_state = {0};
 
+/* One lock for shared_state. Every critical section must use the SAME lock. */
+static portMUX_TYPE state_mux = portMUX_INITIALIZER_UNLOCKED;
+
 /* ---------- RTOS Objects ---------- */
 static SemaphoreHandle_t xButtonSem[NUM_BUTTONS];
 static TimerHandle_t     xDebounceTimer[NUM_BUTTONS];
@@ -843,7 +849,7 @@ static void IRAM_ATTR gpio_isr_handler(void *arg) {
     }
 
     if (xWoken) {
-        portYIELD_FROM_ISR(xWoken);
+        portYIELD_FROM_ISR();
     }
 }
 
@@ -900,8 +906,7 @@ void vDebounceCallback(TimerHandle_t xTimer) {
 
     uint8_t still_pressed = read_button(btn);
 
-    static portMUX_TYPE debounce_mux = portMUX_INITIALIZER_UNLOCKED;
-    taskENTER_CRITICAL(&debounce_mux);
+    taskENTER_CRITICAL(&state_mux);
     if (still_pressed) {
         shared_state.button_active[btn] = 1;
         shared_state.press_count[btn]++;
@@ -909,7 +914,7 @@ void vDebounceCallback(TimerHandle_t xTimer) {
     } else {
         shared_state.button_active[btn] = 0;
     }
-    taskEXIT_CRITICAL(&debounce_mux);
+    taskEXIT_CRITICAL(&state_mux);
 }
 
 /* ---------- Button Handler Task (Priority 3) ---------- */
@@ -926,18 +931,17 @@ static void vButtonHandlerTask(void *pvParameters) {
 
 /* ---------- LED Pattern Task (Priority 1) ---------- */
 static void vPatternTask(void *pvParameters) {
-    portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
     uint8_t  pattern;
     uint8_t  tick = 0;
     uint32_t counts[NUM_BUTTONS];
 
     for (;;) {
-        taskENTER_CRITICAL(&mux);
+        taskENTER_CRITICAL(&state_mux);
         pattern = shared_state.active_pattern;
         for (int i = 0; i < NUM_BUTTONS; i++) {
             counts[i] = shared_state.press_count[i];
         }
-        taskEXIT_CRITICAL(&mux);
+        taskEXIT_CRITICAL(&state_mux);
 
         switch (pattern) {
             case 0:
@@ -1013,31 +1017,35 @@ void app_main(void) {
 }
 ```
 
-Note the ESP32 differences. The `IRAM_ATTR` on the ISR ensures the handler code is in RAM, not flash, which is required for ESP32 GPIO ISRs. The `portMUX_TYPE` parameter on `taskENTER_CRITICAL` / `taskEXIT_CRITICAL` is an ESP-IDF extension for the dual-core architecture. The `portYIELD_FROM_ISR()` call on ESP32 does not take a parameter; it yields unconditionally.
+Note the ESP32 differences. The `IRAM_ATTR` on the ISR ensures the handler code is in RAM, not flash, which is required for ESP32 GPIO ISRs. The `portMUX_TYPE` parameter on `taskENTER_CRITICAL` / `taskEXIT_CRITICAL` is an ESP-IDF extension for the dual-core architecture: it names a spinlock, and all code that touches the same data must pass the same lock. On older ESP-IDF versions `portYIELD_FROM_ISR()` takes no parameter and yields unconditionally, so the ISR checks `xWoken` first (ESP-IDF 5 also accepts the flag as an argument).
 
 </TabItem>
 </Tabs>
 
 ### System Data Flow
 
+From a button edge to the shared state. Every edge, the first and each bounce, restarts the timer:
+
+```text
+  Button (PA0-PA3)     ISR                 Debounce timer
+  ────────────────     ───                 ──────────────
+  rising edge ───────► ResetFromISR() ───► restart 50 ms
+                       GiveFromISR()
+  bounce ────────────► ResetFromISR() ───► restart 50 ms
+
+  (pin quiet for 50 ms)                    callback runs
+                                           read GPIO
+                                           update shared_state
 ```
-Buttons (PA0-PA3)          ISR Handlers            Debounce Timers
-  │                           │                        │
-  │──rising edge────────────>│                        │
-  │                           │──ResetFromISR()──────>│ (restart 50 ms)
-  │                           │──GiveFromISR()        │
-  │                           │                        │
-  │──bounce (ignored)───────>│                        │
-  │                           │──ResetFromISR()──────>│ (restart 50 ms)
-  │                           │                        │
-  │  (50 ms of silence)       │                        │──callback fires
-  │                           │                        │──read GPIO
-  │                           │                        │──update shared_state
-  │                           │                        │
-  │              Button Handler Task         Pattern Task
-  │                     │                        │
-  │                     │──take semaphore        │──read shared_state
-  │                     │──log ISR event         │──drive LEDs
+
+From the shared state to the LEDs. The two tasks never wait for each other:
+
+```text
+  Button handler task             Pattern task
+  ───────────────────             ────────────
+  take semaphore (from ISR)       read shared_state
+  log the ISR event               drive the LEDs
+  sleep 5 ms                      sleep 200 ms
 ```
 
 ## Breaking the Rules: Blocking in an ISR
@@ -1060,27 +1068,30 @@ void EXTI0_IRQHandler_BROKEN(void) {
 }
 ```
 
-When this ISR fires, `xSemaphoreTake` checks whether the semaphore is available. If it is not (which is the case because the semaphore was not given), the function tries to put the calling "task" to sleep. But there is no task; the processor is in Handler mode. The scheduler attempts a context switch, PendSV is requested but cannot preempt the current ISR (it has the lowest priority), and the system freezes.
+When this ISR runs, `xSemaphoreTake` finds that the semaphore is not available (nothing has given it) and tries to put the calling "task" to sleep. But the caller is an ISR, not a task. The scheduler asks for a context switch through PendSV, which has the lowest priority and cannot interrupt the ISR. The ISR waits for the switch, the switch waits for the ISR, and the system freezes.
 
-If you have `configASSERT` enabled (and you should during development), the kernel catches this violation before the hang:
+If `configASSERT` is enabled (keep it enabled during development), the kernel catches the error before the freeze:
 
 ```c
 /* FreeRTOSConfig.h */
 #define configASSERT(x) if (!(x)) { taskDISABLE_INTERRUPTS(); for(;;); }
 ```
 
-With assertions enabled, the system halts immediately with a predictable state rather than exhibiting random corruption. The debugger will show the program counter inside the assert handler, and the call stack will trace back to the offending ISR. The FreeRTOS `port.c` file contains asserts that check whether the current interrupt priority is valid for API calls, catching both the "blocking in ISR" error and the "priority too high" error.
+The system then stops at once, in a known place, before any data is damaged. The debugger shows the program stopped in the assert loop, and the call stack leads back to the ISR at fault. The FreeRTOS `port.c` file contains two such checks:
 
-In a debug session, you will see the assert fire from within the port layer. The typical call chain looks like this:
+- `vPortEnterCritical` stops when a task-level function is called from an interrupt (the "blocking in ISR" error).
+- `vPortValidateInterruptPriority` stops when a FromISR function is called from an interrupt that is more urgent than the threshold (the "priority too high" error).
+
+For the broken ISR above, the call chain in the debugger looks like this:
 
 ```
 EXTI0_IRQHandler
   -> xSemaphoreTake
     -> xQueueSemaphoreTake
-      -> vPortValidateInterruptPriority  (ASSERT FAILS)
+      -> vPortEnterCritical  (ASSERT FAILS)
 ```
 
-The lesson is simple: always use `FromISR` variants in interrupt context, and always enable `configASSERT` during development.
+So: use only `FromISR` functions inside an interrupt, and keep `configASSERT` enabled during development.
 
 ## Project Structure
 
@@ -1171,7 +1182,7 @@ A monitor's readings are only comparable if they are taken on a steady cadence, 
 </CardGrid>
 
 :::tip[Next Lesson]
-In [Lesson 7: Memory Management and Safety](/education/rtos-programming/memory-management-safety), you will tackle the hidden costs of `pvPortMalloc` and `pvPortFree`. You will learn the five FreeRTOS heap allocation schemes, detect stack overflows at runtime, use static allocation to eliminate heap fragmentation entirely, and build a system that reports its own memory usage over serial.
+In [Debugging and Profiling RTOS Applications](/education/rtos-programming/debugging-profiling-rtos-applications/), you will find bugs that only show up in the timing between tasks. You will collect FreeRTOS runtime statistics, record task timelines with SEGGER SystemView or Tracealyzer, and diagnose a deadlock, a priority inversion, and a stack overflow planted in ready-made firmware.
 :::
 
 <RtosProgrammingComments />

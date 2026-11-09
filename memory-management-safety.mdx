@@ -25,12 +25,12 @@ import { Card, CardGrid, Badge, Steps, LinkButton, FileTree } from '@astrojs/sta
 
 import RtosProgrammingComments from '../../../../components/rtos-programming/RtosProgrammingComments.astro';
 
-Embedded systems do not have virtual memory, swap files, or an operating system that politely terminates a process when it runs out of RAM. A single stack overflow or heap fragmentation bug can silently corrupt data, crash the firmware hours later, or create a safety hazard. In this lesson you will build a UART command processor that avoids dynamic allocation entirely by using FreeRTOS static allocation APIs. You will measure stack usage with high-water marks, compare the five FreeRTOS heap schemes to understand their tradeoffs, and configure the memory protection unit (MPU) to catch an intentional buffer overrun at the hardware level. #FreeRTOS #MemorySafety #MPU
+A device passes every test on the bench, then resets by itself after three weeks in the field. Very often the cause is memory: one task wrote past the end of its stack, or the heap was cut into pieces too small to use. A microcontroller has no operating system to stop the faulty code, so the damage is silent and the crash comes later, in a place that has nothing to do with the cause. In this lesson you build a UART command processor that takes no memory at run time: every FreeRTOS object is allocated statically. You measure how much stack each task really uses, compare the five FreeRTOS heap schemes, make a stack overflow on purpose and catch it, and see what a memory protection unit (MPU) adds on chips that have one. #FreeRTOS #MemorySafety #MPU
 
 ## What We Are Building
 
 <Card title="Memory-Safe Command Processor" icon="star">
-A UART-driven command processor where every FreeRTOS object (tasks, queues, semaphores) is statically allocated. The system accepts text commands over serial, parses them, and executes actions like toggling LEDs or reporting memory statistics. Stack watermarking monitors each task's peak usage. A deliberate buffer overflow triggers an MPU fault, demonstrating hardware-level memory protection.
+A command processor on the serial port (UART) in which every FreeRTOS object (tasks, queues, the mutex) is statically allocated: its memory is reserved when the program is built, not requested while it runs. The system accepts text commands, and switches an LED or reports memory statistics. Stack watermarking shows each task's peak stack use. A deliberate stack overflow shows the kernel catching the fault, and a write to an invalid address shows the processor's own fault handler.
 </Card>
 
 **Project specifications:**
@@ -59,43 +59,59 @@ A UART-driven command processor where every FreeRTOS object (tasks, queues, sema
 <InArticleAd />
 
 
-On a desktop PC, the operating system gives each process its own virtual address space backed by gigabytes of physical RAM and disk-based swap. If a process allocates too much memory, the OS can page out other processes, kill the offender, or simply slow everything down. None of this exists on a microcontroller. The STM32F103C8T6 has 20 KB of SRAM. That is the total. Every task stack, every queue buffer, every global variable, and the FreeRTOS kernel data structures all share that 20 KB with no protection between them.
-
-Three failure modes dominate embedded memory bugs:
-
-**Stack overflow.** Each FreeRTOS task has its own stack, allocated at task creation. If a function call chain goes too deep, or a local array is too large, the stack pointer grows past the allocated region and silently overwrites whatever sits below it in memory. This might be another task's stack, a queue buffer, or the kernel's internal state. The corruption may not cause a visible crash for minutes or hours, making it extremely difficult to diagnose.
-
-**Heap fragmentation.** If your application repeatedly allocates and frees different-sized blocks, the heap gradually breaks into small non-contiguous fragments. Eventually a perfectly reasonable allocation fails because no single contiguous block is large enough, even though the total free memory is sufficient. On a desktop this might cause a minor slowdown. On a microcontroller it means your firmware stops working in the field.
-
-**Memory leaks.** Forgetting to free allocated memory is less obvious on an embedded system because there is no process exit to reclaim everything. The leak accumulates across days or weeks of continuous operation until the heap is exhausted.
+On a desktop PC, the operating system gives each program its own protected memory, backed by gigabytes of RAM. A program that takes too much is slowed or stopped, and the others continue. A microcontroller has none of this. The STM32F103C8T6 has 20 KB of SRAM in total. Every task stack, every queue buffer, every global variable and the kernel's own data share that 20 KB, with no wall between them.
 
 ```text
   STM32F103 Memory Map (20 KB SRAM)
-  ──────────────────────────────────
-  0x2000_5000 ┌──────────────────┐
-              │   FreeRTOS Heap  │ configTOTAL_HEAP
-              │   (task stacks,  │ = 10 KB
-              │    queues, TCBs) │
-  0x2000_2800 ├──────────────────┤
-              │   .bss + .data   │ Global variables
-              │   (static alloc) │ SSD1306 framebuf
-  0x2000_0400 ├──────────────────┤
-              │   MSP (main      │ Used before
-              │   stack pointer) │ scheduler starts
-  0x2000_0000 └──────────────────┘
 
-  Every byte counts. A stack overflow in one
-  task silently corrupts another task's data.
+  0x2000_5000 ┌────────────────────┐ top of RAM
+              │  Main stack (MSP)  │ startup code
+              │  grows down   ▼    │ and interrupts
+              ├────────────────────┤
+              │  unused            │
+              ├────────────────────┤
+              │  .bss              │ FreeRTOS heap,
+              │  (zeroed at        │ static task
+              │   startup)         │ stacks, TCBs,
+              │                    │ queues, buffers
+              ├────────────────────┤
+              │  .data             │ initialized
+              │                    │ global variables
+  0x2000_0000 └────────────────────┘ start of RAM
 ```
 
-The solution used by most safety-critical embedded systems is straightforward: avoid dynamic allocation entirely. Allocate everything at startup, use fixed-size buffers, and verify at compile time that everything fits. FreeRTOS supports this approach through its static allocation API, and this lesson is built around that philosophy.
+Three faults cause most embedded memory bugs.
+
+**Stack overflow.** A stack is the working space of a task: each function call puts its return address and local variables there, and removes them when it returns. Each FreeRTOS task has its own stack of a fixed size. If the calls go too deep, or a local array is too large, the task writes past the end of its stack into whatever lies next to it: another task's stack, a queue buffer, or kernel data. Nothing stops it. From outside you see a fault that seems to have no cause: a reading that changes by itself, a different task that crashes, a reset once a week.
+
+**Heap fragmentation.** The heap is a region from which code asks for blocks of memory while it runs (`malloc`, or `pvPortMalloc` in FreeRTOS) and gives them back (`free`). Blocks of different sizes are taken and returned in a different order, so the free memory ends as many small gaps between blocks still in use. A request needs one unbroken block. It can fail while the total free memory is more than enough:
+
+```text
+  A 60 byte heap after hours of allocate and free
+
+  ┌──────┬──────┬──────┬──────┬──────┬──────┐
+  │ used │ free │ used │ free │ used │ free │
+  │  10  │  10  │  10  │  10  │  10  │  10  │
+  └──────┴──────┴──────┴──────┴──────┴──────┘
+
+  Free in total: 30 bytes
+  Largest block you can get: 10 bytes
+```
+
+It is like a car park with thirty free spaces, none of them side by side: there is no room for one bus. On a microcontroller this is firmware that works for days and then fails.
+
+**Memory leaks.** A block that is never freed is lost until the next reset. A small leak in code that runs every minute empties the heap after days or weeks.
+
+Most safety-critical embedded systems therefore avoid dynamic allocation completely: reserve everything at startup, use buffers of fixed size, and check at build time that everything fits. FreeRTOS supports this through its static allocation API, and this lesson is built on it.
 
 ## FreeRTOS Heap Schemes
 
 <InArticleAd />
 
 
-FreeRTOS does not use the standard C library `malloc` and `free` by default. Instead, it provides five heap implementation files in the `portable/MemMang/` directory. You link exactly one of these into your project, and all FreeRTOS internal allocations (tasks, queues, semaphores created with the dynamic API) go through it.
+No single heap is right for every product: a heap that can free memory can also fragment, and one that cannot fragment cannot free. So FreeRTOS does not use the C library `malloc` and `free` by default. It provides five heap files in the `portable/MemMang/` directory, and you link exactly one into your project. Every dynamic FreeRTOS allocation (tasks, queues, semaphores created with the dynamic API) goes through it.
+
+In the table, coalescing means joining two free blocks that lie side by side into one larger block, which is the main defence against fragmentation.
 
 | Scheme | Allocate | Free | Coalescing | Best For |
 |--------|----------|------|------------|----------|
@@ -122,7 +138,7 @@ FreeRTOS does not use the standard C library `malloc` and `free` by default. Ins
 
 ### Selecting a Heap Scheme
 
-In your build system, you include exactly one of the five source files. For example, in a Makefile:
+Your build includes exactly one of the five source files. For example, in a Makefile:
 
 ```makefile
 # Choose ONE of these:
@@ -137,7 +153,7 @@ If you use PlatformIO with the STM32Cube framework, the heap scheme is typically
 
 ### Heap Statistics
 
-When using heap_1, heap_2, heap_4, or heap_5, you can query the heap at runtime:
+When using heap_1, heap_2, heap_4, or heap_5, you can query the free heap at runtime (`xPortGetMinimumEverFreeHeapSize` is provided only by heap_4 and heap_5):
 
 ```c
 size_t free_heap = xPortGetFreeHeapSize();
@@ -149,14 +165,14 @@ snprintf(buf, sizeof(buf), "Heap free: %u bytes, min ever: %u bytes\r\n",
 uart_send_string(buf);
 ```
 
-The `xPortGetMinimumEverFreeHeapSize` function returns the smallest amount of free heap that has existed since boot. If this number approaches zero, your system is close to running out of memory.
+`xPortGetMinimumEverFreeHeapSize` returns the smallest amount of free heap since startup. If this number comes close to zero, the system has been close to running out of memory. Both numbers are totals: they do not show fragmentation.
 
 ## Static Allocation
 
 <InArticleAd />
 
 
-The safest approach to memory on embedded systems is to eliminate dynamic allocation entirely. FreeRTOS supports this through its static allocation API. When `configSUPPORT_STATIC_ALLOCATION` is set to 1 in `FreeRTOSConfig.h`, you can create tasks, queues, semaphores, and timers using caller-provided buffers. The kernel never calls `pvPortMalloc` for these objects.
+A heap can run out or fragment only if something uses it. Static allocation removes the question: you declare the memory for each object as an ordinary variable, and the kernel uses that memory and never calls `pvPortMalloc` for it. If the objects do not fit in RAM, the build fails on your desk, not the device in the field. Set `configSUPPORT_STATIC_ALLOCATION` to 1 in `FreeRTOSConfig.h` to create tasks, queues, semaphores, and timers this way.
 
 ### Enabling Static Allocation
 
@@ -168,7 +184,7 @@ The safest approach to memory on embedded systems is to eliminate dynamic alloca
 #define configSUPPORT_DYNAMIC_ALLOCATION    0
 ```
 
-When static allocation is enabled, FreeRTOS requires you to provide memory for the idle task and (if software timers are used) the timer task. You do this by implementing two callback functions:
+The kernel creates two tasks of its own: the idle task and, if software timers are used, the timer task. With static allocation enabled you must provide their memory too, through two callback functions:
 
 ```c
 /* Required when configSUPPORT_STATIC_ALLOCATION == 1 */
@@ -200,7 +216,7 @@ void vApplicationGetTimerTaskMemory(StaticTask_t **ppxTimerTaskTCBBuffer,
 
 ### Creating Static Tasks
 
-Instead of `xTaskCreate`, use `xTaskCreateStatic`. You provide the stack buffer and the task control block (TCB) storage:
+In place of `xTaskCreate`, use `xTaskCreateStatic`. You provide the stack buffer and the storage for the task control block (TCB), the record in which the kernel keeps the task's state. The stack size is counted in words of 4 bytes, so 256 means 1024 bytes:
 
 ```c
 #define CMD_TASK_STACK_SIZE  256
@@ -244,35 +260,35 @@ static StaticSemaphore_t xUartMutexStatic;
 SemaphoreHandle_t xUartMutex = xSemaphoreCreateMutexStatic(&xUartMutexStatic);
 ```
 
-The key benefit is that all memory is visible in the linker map file. You can verify at compile time that your total static allocations fit in the available SRAM. No runtime surprises.
+All of this memory now appears in the linker map file, the list of every variable and its address that the build produces. You can check before you flash that the total fits in the SRAM.
 
 ## Stack Watermarking
 
 <InArticleAd />
 
 
-Every FreeRTOS task has a fixed-size stack allocated at creation time. If you allocate too little, the task overflows its stack and corrupts adjacent memory. If you allocate too much, you waste precious SRAM. Stack watermarking helps you find the right balance.
+You must choose each task's stack size before you know how much the task needs. Too little, and the task overflows its stack and damages the memory next to it. Too much, and you waste SRAM that other tasks need. Stack watermarking replaces the guess with a measurement.
 
 ### How It Works
 
-When FreeRTOS creates a task, it fills the entire stack with a known pattern: `0xA5A5A5A5` (the exact value depends on the port). As the task runs, function calls and local variables overwrite this pattern from the top of the stack downward. The `uxTaskGetStackHighWaterMark` function scans from the bottom of the stack upward, counting how many words still contain the fill pattern. The result is the **high-water mark**: the minimum number of unused stack words since the task started.
+The idea is the line that a flood leaves on a wall: the water has gone, but the mark shows how high it came. When FreeRTOS creates a task, it fills the whole stack with a known pattern, `0xA5A5A5A5` (the exact value depends on the port). As the task runs, function calls and local variables overwrite the pattern, starting at the high-address end and moving down. `uxTaskGetStackHighWaterMark` counts, from the low-address end, how many words still hold the pattern. The result is the **high-water mark**: the smallest amount of unused stack, in words, since the task started.
 
+```text
+  Stack of one task (grows downward on ARM)
+
+  Low address  ┌──────────────────┐ end of the stack
+               │ 0xA5A5A5A5       │
+               │ 0xA5A5A5A5       │ never used: this is
+               │ 0xA5A5A5A5       │ what the mark counts
+               │ ─── watermark ── │ deepest point reached
+               │ (used earlier)   │
+               │ local variables  │ stack pointer now
+               │ saved registers  │
+  High address │ return addresses │ start of the stack
+               └──────────────────┘
 ```
-Stack memory layout (growing downward on ARM):
 
-High address  ┌───────────────────────┐
-              │ 0xA5A5A5A5 (unused)   │  <- Stack bottom (lowest address used)
-              │ 0xA5A5A5A5            │
-              │ 0xA5A5A5A5            │
-              │ ---- watermark ----   │  <- Deepest point ever reached
-              │ local variables       │
-              │ saved registers       │
-              │ return addresses      │
-Low address   │ stack pointer (SP)    │  <- Current top of stack
-              └───────────────────────┘
-```
-
-A high-water mark of 20 words means the task came within 20 words (80 bytes on a 32-bit platform) of overflowing. As a rule of thumb, you want at least 20 to 30% of the stack to remain unused as a safety margin.
+A high-water mark of 20 words means the task came within 20 words (80 bytes on a 32-bit processor) of overflowing. Note the direction: a small number is the dangerous one. As a working rule, keep at least 20 to 30% of the stack unused.
 
 ### Monitoring Task
 
@@ -334,20 +350,20 @@ The output looks like this:
 
 ```
 Name          State  Prio  Stack  Num
-UartRx        R      2     82     1
+UartRx        B      2     82     1
 Command       B      2     104    2
-Monitor       R      1     156    3
+Monitor       X      1     156    3
 IDLE          R      0     58     4
 ```
 
-State codes: R = Ready, B = Blocked, S = Suspended, D = Deleted. The Stack column shows the high-water mark in words.
+State codes: X = Running (the task that called `vTaskList`, here the Monitor task), R = Ready, B = Blocked, S = Suspended, D = Deleted. The Stack column shows the high-water mark in words.
 
 ## Stack Overflow Detection
 
 <InArticleAd />
 
 
-Stack watermarking tells you how close a task came to overflow, but it is passive. You check it periodically and hope you catch problems before they cause damage. FreeRTOS also provides active stack overflow detection that catches overflows as they happen (or shortly after).
+A watermark only tells you something when you read it. If the stack overflows between two readings, the damage is already done. FreeRTOS can also check every stack by itself and call a function of yours, a hook, as soon as it finds an overflow. There are two methods.
 
 ### Method 1: Stack Pointer Check
 
@@ -357,7 +373,7 @@ Set `configCHECK_FOR_STACK_OVERFLOW` to 1 in `FreeRTOSConfig.h`:
 #define configCHECK_FOR_STACK_OVERFLOW  1
 ```
 
-At every context switch, the kernel checks whether the current task's stack pointer has gone past the end of its allocated stack. If it has, the kernel calls `vApplicationStackOverflowHook`. This method is fast (one comparison per context switch) but can miss overflows that happen and recover within a single time slice. If the stack briefly overflows during a deep function call but returns before the next context switch, the damage is done but the check does not catch it.
+At every context switch (each time the kernel changes the running task), the kernel checks whether the stack pointer of the task it is leaving has passed the end of its stack. If it has, the kernel calls `vApplicationStackOverflowHook`. The check is fast, one comparison, but it looks only at that one moment. If a deep function call overflows the stack and returns before the next context switch, the stack pointer is back inside the stack: the damage is done and the check sees nothing.
 
 ### Method 2: Pattern Check
 
@@ -367,11 +383,11 @@ Set `configCHECK_FOR_STACK_OVERFLOW` to 2:
 #define configCHECK_FOR_STACK_OVERFLOW  2
 ```
 
-In addition to the stack pointer check, the kernel verifies that the last 20 bytes of the stack still contain the fill pattern (`0xA5A5A5A5`). If any of those bytes have been overwritten, the overflow hook is called. This catches more cases than Method 1 because even transient overflows that corrupt the guard region are detected. The overhead is slightly higher (checking 20 bytes instead of one pointer).
+The kernel also checks that the last 16 bytes of the stack still hold the fill pattern (`0xA5A5A5A5`). If any of them has changed, it calls the overflow hook. This catches the short overflow that Method 1 misses, because the overwritten bytes stay overwritten after the function returns. The cost is a little higher: 16 bytes compared at each context switch.
 
 ### The Overflow Hook
 
-You must implement this function. It is called from the context of the tick interrupt, so it must not call any blocking functions:
+You must implement this function. It is called from inside the context switch (the PendSV exception on Cortex-M), so it must not call any blocking functions:
 
 ```c
 void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName) {
@@ -403,6 +419,8 @@ static void stack_overflow_recurse(void) {
     volatile uint8_t padding[64];  /* Consume 64 bytes per call */
     (void)padding;
     recurse_depth++;
+    taskYIELD();                    /* Force a context switch so the kernel
+                                       checks this stack at every level */
     stack_overflow_recurse();       /* Never returns */
 }
 
@@ -414,18 +432,18 @@ static void trigger_stack_overflow(void) {
 }
 ```
 
-When the overflow is detected, you will see the hook fire with the offending task's name. The recursion depth at which it fires depends on the task's stack size and the overhead per frame.
+The kernel checks a stack only at a context switch. Without the `taskYIELD()` call, the recursion would run through all of the RAM below the stack within one tick and end in a HardFault before any check. When the overflow is detected, you will see the hook fire with the offending task's name. The recursion depth at which it fires depends on the task's stack size and the overhead per frame.
 
 ## Memory Protection Unit (MPU)
 
 <InArticleAd />
 
 
-The Memory Protection Unit is a hardware feature that restricts which memory regions a piece of code can access. When a task tries to read or write an address outside its permitted regions, the MPU generates a fault exception (MemManage or HardFault), stopping the offending code immediately rather than letting it silently corrupt memory.
+The checks above find an overflow after it has happened. A Memory Protection Unit (MPU) prevents the bad write itself. It is hardware inside the processor that holds a list of the memory regions the running code may use. When a task reads or writes an address outside its regions, the MPU raises a fault exception (MemManage or HardFault) and the faulty code stops at that instruction, before it damages anything.
 
 ### STM32F1 Limitation
 
-The STM32F103 (Cortex-M3) used on the Blue Pill does not include an MPU. The Cortex-M3 architecture defines the MPU as optional, and ST chose not to include it in the F1 value line. If you need hardware memory protection, you will need a Cortex-M4 or Cortex-M7 device (STM32F4, F7, H7) or an ESP32, all of which include an MPU or equivalent memory protection.
+The STM32F103 (Cortex-M3) used on the Blue Pill does not include an MPU. The Cortex-M3 architecture defines the MPU as optional, and ST chose not to include it in the STM32F103C8. If you need hardware memory protection, you will need a Cortex-M4 or Cortex-M7 device (STM32F4, F7, H7) or an ESP32, all of which include an MPU or equivalent memory protection.
 
 ### FreeRTOS MPU Port
 
@@ -491,18 +509,18 @@ void HardFault_Handler(void) {
 }
 ```
 
-The key takeaway: on devices with an MPU, every task gets its own sandbox. On devices without one (like the Blue Pill), you rely on defensive programming, static analysis, and stack overflow detection to catch bugs before deployment.
+On a device with an MPU, each task can be closed inside its own regions. On a device without one (like the Blue Pill), you depend on careful code, static allocation, and stack overflow detection to find the bugs before the product ships.
 
 ## Memory Pools
 
 <InArticleAd />
 
 
-Dynamic allocation (even with heap_4 coalescing) carries fragmentation risk when block sizes vary. A memory pool eliminates this risk entirely by pre-allocating a fixed number of identically sized blocks. Allocation and deallocation are both O(1), with zero fragmentation by design.
+Some programs do need to take and return buffers while they run: a message arrives, needs a buffer, and releases it later. A heap can fragment when the block sizes differ, even with heap_4. A memory pool gives the same service without that risk: a fixed number of blocks, all of one size, reserved in advance. Every free block fits every request, so the pool cannot fragment, and taking or returning a block always takes the same short time.
 
 ### Pool Using a FreeRTOS Queue
 
-The simplest way to implement a memory pool in FreeRTOS is to use a queue of pointers. At initialization, you create N buffers and push their addresses into a queue. To allocate, a task takes a pointer from the queue. To free, it gives the pointer back. The queue handles all synchronization automatically.
+The simplest pool in FreeRTOS is a queue of pointers. At startup you create N buffers and put their addresses in a queue. To allocate, a task takes a pointer from the queue. To free, it puts the pointer back. The queue makes this safe between tasks.
 
 ```c
 #define POOL_BLOCK_SIZE    64   /* Bytes per block */
@@ -539,9 +557,9 @@ void pool_free(void *ptr) {
 
 ### Why This Works
 
-The queue enforces a maximum of N outstanding allocations. Every block is the same size, so there is no fragmentation. The queue's built-in blocking means a task that tries to allocate from an empty pool can either wait for a block to be returned or timeout and handle the failure gracefully. ISR-safe variants (`xQueueReceiveFromISR`, `xQueueSendFromISR`) let you use the pool from interrupt context too.
+The queue never hands out more than N blocks. A task that asks an empty pool can wait for a block to come back, or stop waiting after a timeout and handle the failure. The FromISR versions (`xQueueReceiveFromISR`, `xQueueSendFromISR`) let an interrupt routine use the pool too.
 
-In the complete project below, command buffers are allocated from a memory pool. Each UART command string gets a pool block, passes through the command queue, and returns to the pool after processing.
+In the complete project below, each UART command string gets a pool block, travels through the command queue, and returns to the pool after it is processed.
 
 ## Complete Project: Memory-Safe Command Processor
 
@@ -557,7 +575,7 @@ Supported commands:
 | `led on` | Turn on the onboard LED (PC13) |
 | `led off` | Turn off the onboard LED (PC13) |
 | `status` | Print stack watermarks and heap statistics |
-| `stress` | Allocate and free memory blocks to demonstrate fragmentation |
+| `stress` | Allocate and free every pool block to show that the pool cannot fragment |
 | `overflow` | Trigger a deliberate stack overflow for demonstration |
 
 <Tabs>
@@ -703,6 +721,7 @@ static void stack_overflow_recurse(void) {
     volatile uint8_t padding[64];
     (void)padding;
     recurse_depth++;
+    taskYIELD();   /* Force a context switch so the kernel checks this stack */
     stack_overflow_recurse();
 }
 
@@ -1046,6 +1065,7 @@ static void stack_overflow_recurse(void) {
     volatile uint8_t padding[64];
     (void)padding;
     recurse_depth++;
+    taskYIELD();   /* Force a context switch so the kernel checks this stack */
     stack_overflow_recurse();
 }
 
@@ -1265,37 +1285,31 @@ void app_main(void) {
 }
 ```
 
-Note the ESP32 differences: stack sizes are much larger (ESP32 tasks typically need 2048+ bytes), the UART driver is provided by ESP-IDF rather than bare-metal register access, and `app_main` returns normally because the ESP-IDF scheduler starts before `app_main` is called. The `vApplicationGetIdleTaskMemory` and `vApplicationGetTimerTaskMemory` callbacks are not needed because ESP-IDF handles idle and timer task allocation internally.
+Note the ESP32 differences: ESP-IDF counts stack sizes in bytes, not words, and its tasks typically need 2048 bytes or more, the UART driver is provided by ESP-IDF rather than bare-metal register access, and `app_main` returns normally because the ESP-IDF scheduler starts before `app_main` is called. The `vApplicationGetIdleTaskMemory` and `vApplicationGetTimerTaskMemory` callbacks are not needed because ESP-IDF handles idle and timer task allocation internally.
 
 </TabItem>
 </Tabs>
 
 ### Data Flow
 
-```
-┌──────────────┐  char *ptr  ┌──────────────┐
-│  UartRx      │────────────>│  Command      │
-│  (assembles  │  xCmdQueue  │  (parses and  │
-│   commands)  │  depth = 8  │   executes)   │
-│  Priority 2  │             │  Priority 2   │
-└──────┬───────┘             └──────┬────────┘
-       │                            │
-       │  pool_alloc()              │  pool_free()
-       v                            v
-┌──────────────────────────────────────────┐
-│            Memory Pool (8 x 64 bytes)    │
-│  Queue of pointers: take = alloc,        │
-│                     give = free           │
-└──────────────────────────────────────────┘
-
-┌──────────────┐
-│  Monitor     │  Prints stack watermarks and
-│  (periodic)  │  heap statistics every 5 seconds
-│  Priority 1  │
-└──────────────┘
+```text
+  ┌──────────────┐  char *ptr  ┌──────────────┐
+  │  UartRx      │────────────►│  Command     │
+  │  (assembles  │  xCmdQueue  │  (parses and │
+  │   commands)  │  depth = 8  │   executes)  │
+  │  Priority 2  │             │  Priority 2  │
+  └──────┬───────┘             └──────┬───────┘
+         │                            │
+         │  pool_alloc()              │  pool_free()
+         ▼                            ▼
+  ┌───────────────────────────────────────────┐
+  │        Memory Pool (8 x 64 bytes)         │
+  │  Queue of pointers: take = alloc,         │
+  │                     give = free           │
+  └───────────────────────────────────────────┘
 ```
 
-The UartRx task allocates a buffer from the pool when the first character of a new command arrives. Once the command is complete (newline received), the buffer pointer is sent through `xCmdQueue`. The Command task receives the pointer, processes the command, and returns the buffer to the pool. Ownership of each buffer is always clear: exactly one task holds a reference at any time.
+The UartRx task takes a buffer from the pool when the first character of a new command arrives. When the command is complete (a newline arrives), it sends the buffer pointer through `xCmdQueue`. The Command task receives the pointer, processes the command, and returns the buffer to the pool. Exactly one task holds each buffer at any time, so no buffer is freed twice or forgotten. A third task, Monitor (priority 1), prints the stack watermarks and heap statistics every 5 seconds.
 
 ## Project Structure
 
@@ -1346,7 +1360,7 @@ These settings must be present for static allocation, stack monitoring, and over
 #define configTIMER_QUEUE_LENGTH                5
 ```
 
-The total heap size is set to 4 KB. Since all tasks, queues, and the mutex are statically allocated, the heap is only used for the stress test demonstration. In a production system with `configSUPPORT_DYNAMIC_ALLOCATION` set to 0, you would not need the heap at all.
+The total heap size is set to 4 KB. Since all tasks, queues, and the mutex are statically allocated, nothing in this project takes memory from the heap, so the `status` command should always report the same free heap. The heap is kept only so that the heap statistics functions are available. In a production system with `configSUPPORT_DYNAMIC_ALLOCATION` set to 0, you would not need the heap at all.
 
 ### PlatformIO Configuration
 
@@ -1373,7 +1387,7 @@ framework = espidf
 
 <CardGrid>
   <Card title="Switch Heap Schemes and Compare" icon="star">
-    Build the project four times, linking heap_1, heap_2, heap_4, and heap_5 in turn. Run the "stress" command with each scheme. With heap_1 the stress test will fail (free is a no-op). With heap_2 and heap_4, compare the free heap reported after the stress cycle. Log your findings and note which scheme recovers all the memory.
+    Build the project four times, linking heap_1, heap_2, heap_4, and heap_5 in turn (with heap_1 and heap_2, remove the `xPortGetMinimumEverFreeHeapSize` call, which only heap_4 and heap_5 provide). Add a test command that calls `pvPortMalloc` and `vPortFree` with blocks of mixed sizes, and run it with each scheme. With heap_1 the memory never comes back (free does nothing). With heap_2 and heap_4, compare the free heap reported after the cycle. Log your findings and note which scheme recovers all the memory.
   </Card>
 
   <Card title="Implement a Custom Allocator" icon="rocket">
@@ -1390,7 +1404,7 @@ framework = espidf
 </CardGrid>
 
 :::tip[Next Lesson]
-In [Lesson 6: Software Timers and Interrupt Management](/education/rtos-programming/software-timers-interrupt-management), you will learn how to schedule periodic and one-shot callbacks without creating dedicated tasks. You will also integrate hardware interrupts with FreeRTOS using deferred interrupt processing, where an ISR signals a task through a semaphore or direct-to-task notification and the task handles the actual work.
+In [Software Timers and Interrupt Management](/education/rtos-programming/software-timers-interrupt-management/), you will run functions after a delay or at a fixed period without a task for each one. You will also connect hardware interrupts to FreeRTOS with deferred interrupt processing: a short interrupt routine signals a task, and the task does the real work.
 :::
 
 <RtosProgrammingComments />

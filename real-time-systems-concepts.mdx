@@ -25,12 +25,12 @@ import { Card, CardGrid, Badge, Steps, LinkButton, FileTree } from '@astrojs/sta
 
 import RtosProgrammingComments from '../../../../components/rtos-programming/RtosProgrammingComments.astro';
 
-Every embedded system makes promises about timing. A motor controller must update its PWM output within microseconds, a sensor logger must sample at a fixed rate, and a safety interlock must respond before a mechanical limit is reached. In this lesson you will build a jitter measurement rig that toggles GPIO pins from both a bare-metal super loop and a FreeRTOS task, then compare the timing stability of each approach on an oscilloscope or logic analyzer. The results will show you exactly why real-time operating systems exist. #RTOS #RealTime #Jitter
+A controller that reads its sensor on time in one cycle and a few milliseconds late in the next makes a motor run rough, and a logger with an uneven sample rate records data that nobody can trust. The program gives the right values; its timing is unsteady. In this lesson you measure that unsteadiness, which is called jitter. You toggle an output pin from a plain loop and from a FreeRTOS task, and you compare the two signals on an oscilloscope or logic analyzer. The numbers show what a real-time operating system (RTOS) is for. #RTOS #RealTime #Jitter
 
 ## What We Are Building
 
 <Card title="Jitter Measurement Rig" icon="star">
-A side-by-side timing comparison between bare-metal and RTOS task execution. Two GPIO pins toggle at a target frequency: one driven by a simple while-loop delay, the other by a FreeRTOS periodic task. You will capture both signals, measure jitter, and calculate worst-case execution time for each approach.
+A timing comparison between a bare-metal program (one with no operating system) and an RTOS task. A GPIO pin (a general-purpose output pin) toggles at a target rate, first from a while-loop delay and then from a FreeRTOS periodic task. You capture the signal in both cases and measure its jitter.
 </Card>
 
 **Project specifications:**
@@ -60,21 +60,21 @@ A side-by-side timing comparison between bare-metal and RTOS task execution. Two
 <InArticleAd />
 
 
-A system is "real-time" when correctness depends not only on producing the right answer but on producing it before a deadline. A sorting algorithm that returns the correct result one second late is still correct in a general-purpose context. A brake controller that commands the calipers one second late is a failure, regardless of how mathematically perfect the output is.
+A system is real-time when a right answer that arrives after its deadline counts as a wrong answer. Real-time does not mean fast. It means on time, every time. A program that sorts a list one second late is still correct. A brake controller that acts one second late has failed, however exact its output.
 
-Real-time systems are classified into three categories based on the consequences of missing a deadline.
+Real-time systems are put in three classes by what a missed deadline costs.
 
 ### Hard Real-Time
 
-A missed deadline is a system failure. The result produced after the deadline is not just late; it is dangerous or useless. Examples include airbag deployment controllers, anti-lock brake modules, cardiac pacemakers, and motor commutation loops. These systems must guarantee that every deadline is met under all operating conditions.
+A missed deadline is a system failure. A result after the deadline is dangerous or useless. Examples are airbag controllers, anti-lock brake modules, cardiac pacemakers, and motor commutation loops (the timed switching of motor windings). These systems must meet every deadline under all operating conditions.
 
 ### Soft Real-Time
 
-A missed deadline degrades quality but does not cause failure. The system continues to function, and late results still have value. Audio and video streaming are classic examples: a dropped frame or a glitch in the audio is noticeable but tolerable. The system recovers on the next cycle. Most interactive user interfaces also fall into this category.
+A missed deadline lowers quality but does not cause failure, and a late result still has value. Audio and video streaming are examples: a dropped frame is noticed but tolerated, and the system recovers on the next cycle. Most user interfaces are also in this class.
 
 ### Firm Real-Time
 
-A late result is worthless but does not cause catastrophic failure. The system simply discards the result and moves on. A sensor sampling system that misses its window produces stale data that cannot be used in the current control cycle, but the hardware is not damaged. Financial trading systems that must execute within a price window are another example: a late trade is not executed, but nothing crashes.
+A late result is worthless but does no damage. The system discards it and continues. A sensor sample that misses its window is too old for the current control cycle, but the hardware is not harmed. A trading system that must act inside a price window is another example: a late trade is not made, and nothing else fails.
 
 | Category | Missed Deadline Consequence | Example |
 |----------|----------------------------|---------|
@@ -82,30 +82,14 @@ A late result is worthless but does not cause catastrophic failure. The system s
 | Soft | Degraded quality, system recovers | Audio streaming, GUI updates |
 | Firm | Late result discarded, no damage | Sensor sampling, network packet processing |
 
-Most embedded systems you will build in practice fall into the soft or firm category. True hard real-time systems require formal verification, certified toolchains, and exhaustive testing. The techniques in this lesson (jitter measurement, WCET analysis, rate-monotonic scheduling) apply to all three categories, but they are essential for hard real-time work.
-
-```text
- Deadline Severity Spectrum
- ─────────────────────────────────────────────
-  Soft               Firm              Hard
-  (degraded          (result           (system
-   quality)           discarded)        failure)
-
-  Audio stream       Sensor sample     Airbag
-  GUI refresh        Packet timeout    Pacemaker
-  Video frame        Price window      Motor ctrl
-
-  ◄── tolerable ──► ◄── useless ──► ◄── danger ──►
-  if late             if late           if late
- ─────────────────────────────────────────────
-```
+Most embedded systems you will build are soft or firm. Hard real-time systems also need formal proof of their timing and exhaustive testing. The techniques in this lesson apply to all three classes, and hard real-time work cannot be done without them.
 
 ## The Super-Loop Problem
 
 <InArticleAd />
 
 
-If you completed the STM32 or ESP32 courses, every project used the same fundamental structure: a `while(1)` loop in `main()` that calls each task function in sequence.
+Most small firmware has one structure: a `while(1)` loop in `main()` that calls each function in turn.
 
 ```c
 int main(void) {
@@ -120,9 +104,9 @@ int main(void) {
 }
 ```
 
-This is called a **super loop** (or polling loop, or bare-metal loop). It is simple, requires no OS, and works well for many applications. But it has a fundamental timing problem.
+This is called a **super loop** (or polling loop, or bare-metal loop). It needs no operating system and works well for many applications. Its weakness is timing.
 
-The loop period is the sum of all task execution times. In the example above, one full iteration takes roughly 2 + 8 + 0.1 + 3 = 13.1 ms. The temperature sensor is read once every 13.1 ms. If you add a new function that takes 5 ms, the sensor now waits 18.1 ms between reads. Every task in the loop is affected by every other task.
+The loop period is the sum of the execution times of all the functions. In the example above, one full pass takes about $2 + 8 + 0.1 + 3 = 13.1\ \text{ms}$, so the temperature sensor is read once every 13.1 ms. If you add a function that takes 5 ms, the sensor waits 18.1 ms between reads. It is like one clerk who serves four counters in turn: a slow customer at one counter delays all the others.
 
 ```text
   Super Loop Timing (each task blocks all others)
@@ -141,18 +125,18 @@ The loop period is the sum of all task execution times. In the example above, on
   Loop period grew by 4 ms. Every task affected.
 ```
 
-This coupling creates **jitter**: variation in the time between successive executions of the same function. If `update_lcd_display()` sometimes takes 8 ms and sometimes takes 12 ms (because of conditional rendering), the sensor read interval varies by 4 ms, and the serial report interval varies by the same amount. No task can maintain a stable period independent of the others.
+This coupling creates **jitter**: variation in the time between one run of a function and its next run. If `update_lcd_display()` sometimes takes 8 ms and sometimes 12 ms (it redraws more on some passes), the interval between sensor reads varies by 4 ms, and so does the interval between serial reports. No function can keep a steady period of its own.
 
-For a blinking LED this does not matter. For a PID motor controller that expects a fixed sample rate, or a communication protocol with tight timing windows, jitter can cause instability, data corruption, or missed packets.
+For a blinking LED this does not matter. A motor control loop is calculated for one fixed sample rate, and a communication protocol has narrow timing windows. There, jitter causes unstable control, corrupted data, or missed packets.
 
 ## Measuring Jitter: Bare-Metal
 
 <InArticleAd />
 
 
-The most reliable way to observe jitter is to toggle a GPIO pin at a known target interval and capture the output with an oscilloscope or logic analyzer. The variation in the measured period is your jitter.
+To see jitter, toggle a GPIO pin at a known target interval and capture the output with an oscilloscope or logic analyzer. The variation in the measured period is the jitter.
 
-Here is a bare-metal program that attempts to toggle PA0 every 1 ms:
+This bare-metal program tries to toggle pin PA0 every 1 ms:
 
 <Tabs>
 <TabItem label="STM32 (Blue Pill)">
@@ -244,7 +228,7 @@ void simulate_sensor_read(void) {
 
 Connect your logic analyzer or oscilloscope probe to PA0 (or GPIO2 on the ESP32) and GND. You should see a square wave with a period close to 2 ms (toggle every 1 ms means the full cycle is 2 ms).
 
-Now increase the sensor simulation to 800 us:
+Now increase the simulated sensor work from 200 us to 800 us (us means microseconds):
 
 ```c
 void simulate_sensor_read(void) {
@@ -254,27 +238,27 @@ void simulate_sensor_read(void) {
 }
 ```
 
-The toggle still tries to fire every 1 ms, but the sensor work takes 800 us, leaving only 200 us of margin. If any interrupt or other overhead pushes the total past 1 ms, the toggle slips. On the logic analyzer you will see the period stretch beyond 2 ms. This is bare-metal jitter in action: the timing of every task is coupled to the execution time of every other task in the loop.
+The toggle is still due every 1 ms, but the sensor work takes 800 us, so only 200 us of margin remains. If an interrupt or any other work pushes one pass beyond 1 ms, the toggle is late, and on the logic analyzer the period stretches beyond 2 ms. The timing of the toggle depends on the execution time of everything else in the loop.
 
 ## FreeRTOS in 60 Seconds
 
 <InArticleAd />
 
 
-FreeRTOS solves the super-loop coupling problem by giving each task its own context (stack, program counter, registers) and letting a **scheduler** decide which task runs at any given moment. The scheduler is driven by a periodic hardware interrupt called the **tick interrupt**.
+FreeRTOS removes this coupling. It is like giving each counter its own clerk, with one manager who decides which clerk works at each moment. Each piece of work becomes a **task**, and the manager is the **scheduler**. The comparison stops here: there is still only one CPU, so only one task runs at a time, and the scheduler switches between tasks so quickly that each one keeps its own timing.
 
-Key concepts:
+Four terms:
 
-- **Task**: an independent function with its own stack that runs as if it owns the CPU. Each task has a priority level.
-- **Scheduler**: runs on every tick interrupt. It checks which tasks are ready and switches the CPU to the highest-priority ready task.
-- **Tick interrupt**: fires at `configTICK_RATE_HZ` (typically 1000 Hz, giving a 1 ms tick). This is the heartbeat of the RTOS.
-- **Preemption**: if a higher-priority task becomes ready (for example, its delay expires), the scheduler immediately pauses the current task and switches to the higher-priority one. The paused task resumes later exactly where it left off.
+- **Task**: a function that runs as if it had the CPU to itself. FreeRTOS keeps a private stack (working memory) and a saved copy of the CPU registers for each task, so it can pause a task and continue it later. Each task has a priority.
+- **Scheduler**: the part of FreeRTOS that gives the CPU to the highest-priority task that is ready to run.
+- **Tick interrupt**: a hardware timer interrupt that runs the scheduler at `configTICK_RATE_HZ` (typically 1000 Hz, a 1 ms tick). Delays are counted in ticks.
+- **Preemption**: when a higher-priority task becomes ready (for example, its delay expires), the scheduler pauses the current task at once and switches to the higher-priority one. The paused task later continues exactly where it stopped.
 
 ### Adding FreeRTOS to an STM32 Project
 
 If you use STM32CubeMX, enable CMSIS_V2 under Middleware and FreeRTOS. CubeMX generates the FreeRTOS source files and configuration header. If you prefer a manual setup, download the FreeRTOS kernel source, add the portable layer for ARM Cortex-M3 (`portable/GCC/ARM_CM3`), and include `FreeRTOSConfig.h` in your project.
 
-On ESP32, FreeRTOS is built into ESP-IDF. You do not need to add anything; just include `freertos/FreeRTOS.h` and `freertos/task.h`.
+On ESP32, FreeRTOS is part of ESP-IDF. Include `freertos/FreeRTOS.h` and `freertos/task.h`, and add nothing else.
 
 ### Creating a Task
 
@@ -306,7 +290,7 @@ The call to `vTaskStartScheduler()` hands control to FreeRTOS. On STM32 you call
 <InArticleAd />
 
 
-Now let us repeat the jitter experiment, but this time the GPIO toggle runs inside a FreeRTOS periodic task using `vTaskDelayUntil()`. This function sleeps until an absolute tick count, not for a relative duration, so the period is independent of how long the task body takes to execute.
+Repeat the jitter experiment with the GPIO toggle inside a FreeRTOS periodic task that uses `vTaskDelayUntil()`. `vTaskDelay()` sleeps for a duration counted from the moment it is called, so the period becomes the delay plus the time the task body took. `vTaskDelayUntil()` sleeps until a fixed time after the previous wake-up, so the period does not depend on how long the task body takes.
 
 <Tabs>
 <TabItem label="STM32 (Blue Pill)">
@@ -316,6 +300,7 @@ Now let us repeat the jitter experiment, but this time the GPIO toggle runs insi
 #include "FreeRTOS.h"
 #include "task.h"
 
+void SystemClock_Config(void);
 static void GPIO_Init(void);
 
 void toggle_task(void *params) {
@@ -323,6 +308,7 @@ void toggle_task(void *params) {
 
     while (1) {
         HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_0);
+        /* Sleep until exactly 1 ms after the previous wake-up */
         vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(1));
     }
 }
@@ -353,10 +339,13 @@ int main(void) {
 <TabItem label="ESP32 (ESP-IDF)">
 ```c
 /* rtos_jitter.c - ESP32 with FreeRTOS */
+/* Set CONFIG_FREERTOS_HZ=1000 in menuconfig first. With the ESP-IDF
+   default of 100 Hz, pdMS_TO_TICKS(1) is 0 and a 1 ms period is not possible. */
 #include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/gpio.h"
+#include "rom/ets_sys.h"
 
 #define TOGGLE_PIN  GPIO_NUM_2
 
@@ -388,22 +377,31 @@ void app_main(void) {
 </TabItem>
 </Tabs>
 
-Flash this and capture PA0 on the logic analyzer. The toggle period will be rock-solid at 2 ms (1 ms per toggle), even though the sensor task is burning 800 us of CPU time every 5 ms. The scheduler preempts the sensor task whenever the toggle task's delay expires, so the toggle task runs at its target rate regardless of what else is happening.
+Flash this and capture PA0 on the logic analyzer. The period is steady at 2 ms (1 ms per toggle), although the sensor task uses 800 us of CPU time in each of its runs. The scheduler preempts the sensor task whenever the delay of the toggle task expires:
 
-This is the core value proposition of an RTOS: **tasks with different periods and priorities run independently**. Adding more low-priority work does not affect the timing of high-priority tasks.
+```text
+  time      0 ms       1 ms       2 ms       3 ms
+  Toggle    █          █          █          █
+  Sensor    ░░░░░░▓▓▓▓ ▓▓▓▓░░░░░░ ░░░░░░░░░░ ░
+                       ▲ the sensor task is stopped here
+                         for the toggle, then continues
+  █ toggle task (priority 3)   ▓ sensor work (priority 1)
+```
+
+This is what an RTOS gives you: **tasks with different periods and priorities keep their own timing**. More low-priority work does not change the timing of high-priority tasks.
 
 ## Worst-Case Execution Time (WCET)
 
 <InArticleAd />
 
 
-Knowing the average execution time of a function is not enough for real-time systems. You need the **worst-case execution time** (WCET): the longest time the function will ever take to complete under any possible input and system state.
+A deadline must hold on the slowest run of a function, so its average execution time is the wrong number to plan with. You need the **worst-case execution time** (WCET): the longest time the function can ever take, for any input and any state of the system.
 
-Why is average-case dangerous? Consider a function that usually takes 50 us but occasionally takes 500 us when a particular branch condition is met. If you design your schedule based on the 50 us average, the system will miss deadlines whenever the slow path triggers. In a hard real-time system, that single miss can be catastrophic.
+Take a function that usually needs 50 us but needs 500 us when one rare condition is true. A schedule planned on the 50 us average misses its deadline every time the slow path runs. In a hard real-time system, one miss is a failure.
 
 ### Measuring WCET
 
-The practical approach is to toggle a GPIO pin high at the start of the critical code section and low at the end, then capture the signal with a logic analyzer over thousands of iterations.
+Set a GPIO pin high at the start of the code under test and low at its end, then capture the signal with a logic analyzer over thousands of runs.
 
 ```c
 void critical_function(void) {
@@ -419,20 +417,20 @@ void critical_function(void) {
 }
 ```
 
-On your logic analyzer, measure the pulse width (high time) across all captured cycles. The maximum pulse width is your measured WCET. For safety, add a margin of 10 to 20 percent on top of the measured maximum to account for rare cache misses, flash wait states, or interrupt latency that you may not have triggered during testing.
+On the logic analyzer, measure the pulse width (the high time) in every captured cycle. The longest pulse is your measured WCET. Add a margin of 10 to 20 percent, because a test cannot be sure to trigger the slowest case (an interrupt that arrives in the middle, for example).
 
-Static analysis tools (such as aiT or Bound-T) can compute WCET from the binary without running the code, but they require detailed hardware models and are typically used only in safety-critical industries (automotive, aerospace, medical).
+Static analysis tools (such as aiT or Bound-T) calculate the WCET from the compiled program without running it. They need a detailed model of the hardware and are used mainly in automotive, aerospace and medical work.
 
 ## Rate-Monotonic Analysis (RMA)
 
 <InArticleAd />
 
 
-Once you know the WCET of each task, you can use **Rate-Monotonic Analysis** to determine whether a set of periodic tasks is schedulable, meaning all tasks will always meet their deadlines.
+Each task you add takes CPU time from the others, and at some load a deadline will be missed. **Rate-Monotonic Analysis** (RMA) tells you, from the WCET and period of each task, whether a set of periodic tasks is schedulable: whether every task will always meet its deadline.
 
 ### The Rule
 
-Assign the highest priority to the task with the shortest period. This is the rate-monotonic priority assignment, and it is provably optimal for fixed-priority preemptive scheduling of independent periodic tasks.
+Give the highest priority to the task with the shortest period. This is the rate-monotonic priority assignment. For independent periodic tasks with fixed priorities and preemption, no other fixed assignment does better.
 
 ```text
   Rate-Monotonic Priority Assignment
@@ -448,19 +446,19 @@ Assign the highest priority to the task with the shortest period. This is the ra
 
 ### The Utilization Bound Test
 
-For N periodic tasks, each with a worst-case execution time $C_i$ and period $T_i$, calculate the total CPU utilization:
+Utilization is the fraction of CPU time a task needs: a task that runs for 1 ms in every 5 ms uses 0.2 of the CPU. For N periodic tasks, where task $i$ has a worst-case execution time $C_i$ and a period $T_i$ (both in ms), add the fractions to get the total utilization $U$:
 
 $$
 U = \sum_{i=1}^{N} \frac{C_i}{T_i}
 $$
 
-The task set is guaranteed schedulable if:
+The task set is guaranteed schedulable if $U$ is not above a limit that depends only on the number of tasks:
 
 $$
 U \leq N \left( 2^{1/N} - 1 \right)
 $$
 
-For common values of N:
+The limit is below 100% because, with fixed priorities, some idle time cannot be used when the periods fit together badly. For common values of N:
 
 | N (tasks) | Utilization Bound |
 |-----------|------------------|
@@ -480,15 +478,15 @@ Suppose you have three periodic tasks:
 | Read sensor | 5 ms | 0.80 ms | 0.160 |
 | Send report | 20 ms | 2.00 ms | 0.100 |
 
-Total utilization: $U = 0.010 + 0.160 + 0.100 = 0.270$
+Total utilization: $U = \frac{0.01}{1} + \frac{0.80}{5} + \frac{2.00}{20} = 0.010 + 0.160 + 0.100 = 0.270$
 
-The bound for 3 tasks is 0.780. Since $0.270 \leq 0.780$, the task set is schedulable with rate-monotonic priority assignment (Toggle LED gets the highest priority because it has the shortest period).
+The bound for 3 tasks is 0.780. Since $0.270 \leq 0.780$, the task set is schedulable with rate-monotonic priorities (Toggle LED gets the highest priority because it has the shortest period).
 
-Now suppose you add a heavy processing task with a period of 10 ms and WCET of 6 ms:
+Now add a heavy processing task with a period of 10 ms and a WCET of 6 ms, a utilization of $6 / 10 = 0.600$:
 
 $U = 0.010 + 0.160 + 0.100 + 0.600 = 0.870$
 
-The bound for 4 tasks is 0.757. Since $0.870 > 0.757$, the utilization test **fails**. This does not guarantee a deadline miss (the test is sufficient but not necessary), but it is a strong warning that the task set may not be schedulable. You would need to either reduce the processing time, increase the period, or use a more detailed analysis (response time analysis) to determine schedulability.
+The bound for 4 tasks is 0.757. Since $0.870 > 0.757$, the utilization test **fails**. A failed test does not prove that a deadline will be missed: the test can only say "safe", never "unsafe". It is a warning. Reduce the processing time, lengthen the period, or check each task with a more exact method (response time analysis).
 
 ## Complete Project: Jitter Measurement Rig
 
@@ -522,15 +520,21 @@ typedef struct {
     uint32_t max_period_us;
     uint32_t sum_period_us;
     uint32_t count;
-    uint32_t last_tick_us;
+    uint32_t last_tick_us;   /* last timestamp, in raw DWT cycles */
 } JitterStats;
 
 static volatile JitterStats stats_1ms = { .min_period_us = UINT32_MAX };
 static volatile JitterStats stats_5ms = { .min_period_us = UINT32_MAX };
 
-/* Microsecond timestamp using DWT cycle counter */
-static inline uint32_t get_us(void) {
-    return DWT->CYCCNT / (SystemCoreClock / 1000000);
+/* Timestamp from the DWT cycle counter. Subtract two readings first and
+   convert afterwards: unsigned subtraction stays correct when the 32-bit
+   counter wraps (every 59.6 s at 72 MHz). */
+static inline uint32_t get_cycles(void) {
+    return DWT->CYCCNT;
+}
+
+static inline uint32_t cycles_to_us(uint32_t cycles) {
+    return cycles / (SystemCoreClock / 1000000);
 }
 
 static void dwt_init(void) {
@@ -544,13 +548,13 @@ void task_toggle_1ms(void *params) {
     TickType_t xLastWakeTime = xTaskGetTickCount();
 
     /* Prime the timestamp */
-    stats_1ms.last_tick_us = get_us();
+    stats_1ms.last_tick_us = get_cycles();
 
     while (1) {
         vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(1));
 
-        uint32_t now = get_us();
-        uint32_t elapsed = now - stats_1ms.last_tick_us;
+        uint32_t now = get_cycles();
+        uint32_t elapsed = cycles_to_us(now - stats_1ms.last_tick_us);
         stats_1ms.last_tick_us = now;
 
         if (stats_1ms.count > 0) {  /* skip first sample */
@@ -570,13 +574,13 @@ void task_toggle_1ms(void *params) {
 void task_toggle_5ms(void *params) {
     TickType_t xLastWakeTime = xTaskGetTickCount();
 
-    stats_5ms.last_tick_us = get_us();
+    stats_5ms.last_tick_us = get_cycles();
 
     while (1) {
         vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(5));
 
-        uint32_t now = get_us();
-        uint32_t elapsed = now - stats_5ms.last_tick_us;
+        uint32_t now = get_cycles();
+        uint32_t elapsed = cycles_to_us(now - stats_5ms.last_tick_us);
         stats_5ms.last_tick_us = now;
 
         if (stats_5ms.count > 0) {
@@ -634,6 +638,19 @@ void task_report(void *params) {
 
         uart_print("---\r\n");
     }
+}
+
+/* ---------- Hooks required by FreeRTOSConfig.h ---------- */
+void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName) {
+    (void)xTask;
+    (void)pcTaskName;
+    taskDISABLE_INTERRUPTS();
+    while (1) { }
+}
+
+void vApplicationMallocFailedHook(void) {
+    taskDISABLE_INTERRUPTS();
+    while (1) { }
 }
 
 /* ---------- Main ---------- */
@@ -715,6 +732,7 @@ void SystemClock_Config(void) {
 <TabItem label="ESP32 (ESP-IDF)">
 ```c
 /* main.c - Jitter Measurement Rig (ESP32 + FreeRTOS) */
+/* Needs CONFIG_FREERTOS_HZ=1000 (menuconfig) for the 1 ms task period. */
 
 #include <stdio.h>
 #include <string.h>
@@ -853,9 +871,9 @@ The program creates four tasks:
 | Sensor | Busy loop (simulated work) | 2 ms | 1 (low) | None |
 | Report | Print statistics over serial | 2000 ms | 1 (low) | None |
 
-The `task_toggle_1ms` and `task_toggle_5ms` functions both use `vTaskDelayUntil()` for precise periodic execution. Each iteration records the elapsed time since the last execution using a microsecond timestamp (DWT cycle counter on STM32, `esp_timer_get_time()` on ESP32). The minimum, maximum, and sum are tracked to compute jitter and mean period.
+The `task_toggle_1ms` and `task_toggle_5ms` functions both use `vTaskDelayUntil()` to keep an exact period. On each pass, a task records the time since its previous pass from a microsecond timestamp (the DWT cycle counter on STM32, a counter of CPU clock cycles, or `esp_timer_get_time()` on ESP32). It keeps the minimum, the maximum and the sum, which give the jitter and the mean period.
 
-The sensor task burns CPU cycles in a busy loop, simulating real ADC and filtering work. Because it runs at the lowest priority, the scheduler preempts it whenever either toggle task is ready to run. This is the key insight: the sensor task consumes spare CPU time without affecting the timing of the higher-priority tasks.
+The sensor task uses CPU time in a busy loop, in place of real measurement and filtering work. It has the lowest priority, so the scheduler preempts it whenever a toggle task is ready. The sensor task uses spare CPU time and does not change the timing of the higher-priority tasks.
 
 The report task prints statistics every 2 seconds. Typical output looks like:
 
@@ -865,7 +883,7 @@ The report task prints statistics every 2 seconds. Typical output looks like:
 ---
 ```
 
-The jitter values of 1 to 4 us are dominated by the tick interrupt resolution and context switch overhead. Compare this to the bare-metal approach where adding 800 us of sensor work can produce jitter in the hundreds of microseconds.
+The jitter of a few microseconds comes from the tick interrupt and from the time the scheduler needs to switch tasks. Compare this with the bare-metal program, where 800 us of sensor work can produce jitter of hundreds of microseconds.
 
 ## Project Structure
 
@@ -1074,7 +1092,7 @@ idf.py -p /dev/ttyUSB0 flash monitor
 
 <CardGrid>
 <Card title="Experiment 1: Increase Sensor Load" icon="rocket">
-Change the sensor task busy loop from 800 us to 1500 us, then to 3000 us. Watch the jitter statistics for the 1 ms and 5 ms tasks. As long as the total utilization stays under the RMA bound, the periodic tasks should maintain stable timing. Calculate the utilization at each load level and compare with the bound.
+Change the sensor task busy loop from 800 us to 1500 us, then to 3000 us. Watch the jitter statistics for the 1 ms and 5 ms tasks. They should not change, because both tasks preempt the sensor task. What changes is the sensor task itself: calculate how often it now completes one run and what fraction of the CPU it uses at each load.
 </Card>
 
 <Card title="Experiment 2: Add a Fourth Periodic Task" icon="rocket">
@@ -1082,11 +1100,11 @@ Create a new task that toggles PA2 every 10 ms at priority 2. Rerun the measurem
 </Card>
 
 <Card title="Experiment 3: Bare-Metal vs. RTOS Side-by-Side" icon="rocket">
-Flash the bare-metal jitter program first, capture 10 seconds of data, and record the min/max/mean period. Then flash the FreeRTOS version with the same sensor load and capture another 10 seconds. Plot both datasets (a spreadsheet works fine) and compare the jitter distributions. The difference is usually dramatic.
+Flash the bare-metal jitter program first, capture 10 seconds of data, and record the min/max/mean period. Then flash the FreeRTOS version with the same sensor load and capture another 10 seconds. Plot both datasets in a spreadsheet and compare the spread of the periods.
 </Card>
 
 <Card title="Experiment 4: Disable Preemption" icon="rocket">
-In `FreeRTOSConfig.h`, set `configUSE_PREEMPTION` to 0 and rebuild. This forces cooperative scheduling: tasks only yield when they explicitly call `vTaskDelay` or `vTaskDelayUntil`. Observe how the jitter of the 1 ms task degrades because it can no longer preempt the sensor task mid-execution. Re-enable preemption when done.
+In `FreeRTOSConfig.h`, set `configUSE_PREEMPTION` to 0 and rebuild. This gives cooperative scheduling: a task keeps the CPU until it calls `vTaskDelay` or `vTaskDelayUntil`. The jitter of the 1 ms task grows, because the task can no longer preempt the sensor task in the middle of its work. Re-enable preemption when done.
 </Card>
 </CardGrid>
 

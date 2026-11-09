@@ -1,10 +1,10 @@
 ---
 title: "Zephyr RTOS Introduction"
-description: "Port the traffic light controller from Lesson 2 to Zephyr RTOS. Learn the Zephyr build system (west), devicetree hardware abstraction, Kconfig configuration, threading model, and cross-RTOS portability patterns."
+description: "Port the FreeRTOS traffic light controller to Zephyr RTOS. Learn the Zephyr build system (west), devicetree hardware abstraction, Kconfig configuration, threading model, and cross-RTOS portability patterns."
 contributors: "sam-macharia,lawrence-langat"
 pubDate: 2026-03-12
 tags: ["zephyr", "rtos", "devicetree", "kconfig", "west", "portability"]
-excerpt: "Take the FreeRTOS traffic light controller from Lesson 2 and rebuild it on Zephyr RTOS using the same hardware. Compare threading APIs, learn devicetree for pin configuration, configure the build with Kconfig, and identify which RTOS concepts transfer directly and which require a different approach."
+excerpt: "Take the FreeRTOS traffic light controller and rebuild it on Zephyr RTOS using the same hardware. Compare threading APIs, learn devicetree for pin configuration, configure the build with Kconfig, and identify which RTOS concepts transfer directly and which require a different approach."
 heroImage: "https://cdn.siliconwit.com/education/rtos-programming/zephyr-rtos-introduction.png"
 ---
 
@@ -25,48 +25,48 @@ import { Card, CardGrid, Badge, Steps, LinkButton, FileTree } from '@astrojs/sta
 
 import RtosProgrammingComments from '../../../../components/rtos-programming/RtosProgrammingComments.astro';
 
-FreeRTOS gives you tasks, queues, and semaphores, but everything else (board support, networking, Bluetooth, filesystem) you wire together yourself from vendor libraries. Porting a FreeRTOS project to a new chip means rewriting the HAL layer, reworking pin definitions, and often restructuring the build system. Zephyr RTOS takes the opposite approach: board support, networking, BLE, logging, and a shell are built in, and switching hardware is a one-line board change in the build command because pin mappings live in devicetree overlays, not in your source code. In this lesson you will take the traffic light controller from Lesson 2 and rebuild it in Zephyr from scratch. Same wiring, same behavior, completely different RTOS. By comparing the two implementations side by side, you will see which concepts transfer directly and where Zephyr makes fundamentally different design choices. #ZephyrRTOS #Devicetree #Portability
+The chip in your product is out of stock for a year, and the replacement comes from another maker. With FreeRTOS that often means weeks of work: FreeRTOS gives you tasks, queues and semaphores, and the pin definitions, drivers, networking and build files are yours to write again. Zephyr RTOS takes the opposite approach. Board support, drivers, networking, Bluetooth and logging are part of it, and the pins are described in a separate file, the devicetree, not in your C code. A change of board is then a new description file and one word in the build command. In this lesson you rebuild the traffic light controller that you wrote with FreeRTOS tasks, on Zephyr: same wiring, same behavior. Setting the two versions side by side shows which ideas carry over unchanged and where Zephyr works differently. #ZephyrRTOS #Devicetree #Portability
 
 ## What We Are Building
 
-<Card title="Zephyr Traffic Light Controller (Port from Lesson 2)" icon="star">
-The same priority-based traffic light controller from Lesson 2, rebuilt on Zephyr RTOS. Three threads manage the light cycle, pedestrian button, and emergency override. GPIO pins are defined in a devicetree overlay instead of hardcoded addresses. Build configuration uses Kconfig and the west build tool. The final result is identical behavior on identical hardware, through a completely different RTOS framework.
+<Card title="Zephyr Traffic Light Controller (Port from FreeRTOS)" icon="star">
+The priority-based traffic light controller from the lesson on [tasks and scheduling](/education/rtos-programming/tasks-scheduling-context-switching/), rebuilt on Zephyr RTOS. Three threads (the Zephyr word for tasks) manage the light cycle, the pedestrian button, and the emergency override. The GPIO pins are named in a devicetree overlay, not written as addresses in the code. The features to build in are chosen with Kconfig, and the `west` tool builds and flashes. The result behaves the same on the same hardware.
 </Card>
 
 **Project specifications:**
 
 | Parameter | Value |
 |-----------|-------|
-| MCU | STM32 Blue Pill or ESP32 DevKit (same as Lesson 2) |
-| RTOS | Zephyr (latest LTS) |
+| MCU | STM32 Blue Pill or ESP32 DevKit (same as the FreeRTOS version) |
+| RTOS | Zephyr 3.7 LTS |
 | Build system | west (Zephyr meta-tool) |
 | Hardware abstraction | Devicetree overlay for GPIO pins |
 | Configuration | Kconfig (prj.conf) |
 | Threads | 3 (light cycle, pedestrian, emergency) |
-| LEDs | Red, Yellow, Green (same wiring as Lesson 2) |
+| LEDs | Red, Yellow, Green (same wiring as the FreeRTOS version) |
 | Buttons | Pedestrian request, Emergency override |
 
 ### Parts List
 
 | Ref | Component | Quantity | Notes |
 |-----|-----------|----------|-------|
-| U1 | STM32 Blue Pill or ESP32 DevKit | 1 | Same board as Lesson 2 |
-| D1 | Red LED | 1 | Same wiring as Lesson 2 |
-| D2 | Yellow LED | 1 | Same wiring as Lesson 2 |
-| D3 | Green LED | 1 | Same wiring as Lesson 2 |
+| U1 | STM32 Blue Pill or ESP32 DevKit | 1 | Same board as the FreeRTOS version |
+| D1 | Red LED | 1 | Same wiring as the FreeRTOS version |
+| D2 | Yellow LED | 1 | Same wiring as the FreeRTOS version |
+| D3 | Green LED | 1 | Same wiring as the FreeRTOS version |
 | R1, R2, R3 | 330 ohm resistor | 3 | LED current limiters |
 | SW1 | Tactile push button | 1 | Pedestrian request |
 | SW2 | Tactile push button | 1 | Emergency override |
-| - | Breadboard and jumper wires | 1 set | Same setup as Lesson 2 |
+| - | Breadboard and jumper wires | 1 set | Same setup as the FreeRTOS version |
 
 ## What Is Zephyr?
 
 <InArticleAd />
 
 
-Zephyr is an open-source RTOS hosted by the Linux Foundation. It supports over 600 boards across architectures including ARM Cortex-M, RISC-V, x86, ARC, and Xtensa. Unlike FreeRTOS, which focuses primarily on task scheduling and leaves everything else to you or third-party libraries, Zephyr ships with integrated subsystems for Bluetooth, networking (TCP/IP, MQTT, CoAP), USB, filesystems, and device drivers.
+Zephyr is an open-source RTOS hosted by the Linux Foundation. It supports over 600 boards on processor families that include ARM Cortex-M, RISC-V, x86, ARC, and Xtensa. FreeRTOS is mainly a scheduler and leaves the rest to you or to other libraries. Zephyr includes the rest: device drivers, Bluetooth, networking (TCP/IP, MQTT, CoAP), USB, and filesystems.
 
-The project started at Wind River as Rocket OS, was open-sourced in 2016, and has since attracted contributions from Intel, Nordic Semiconductor, NXP, and hundreds of other companies. Major products like the Google Nest thermostats and Gralmarly's keyboard firmware run on Zephyr.
+The project started at Wind River as Rocket OS and became open source in 2016. Intel, Nordic Semiconductor, NXP, and hundreds of other companies contribute to it.
 
 ### Key Differences from FreeRTOS
 
@@ -81,36 +81,40 @@ The project started at Wind River as Rocket OS, was open-sourced in 2016, and ha
 | Licensing | MIT | Apache 2.0 |
 | Scope | Kernel + minimal extras | Full OS with subsystems |
 
+FreeRTOS is a small kernel, and you choose and connect everything around it:
+
 ```text
-  FreeRTOS vs Zephyr Scope
-  ──────────────────────────────────────────
-  FreeRTOS:
+  FreeRTOS
   ┌───────────────┐
   │  Task Sched.  │  You add everything else:
   │  Queues       │  HAL, drivers, TCP/IP,
   │  Semaphores   │  BLE, USB, filesystem...
   │  Timers       │
   └───────────────┘
+```
 
-  Zephyr:
+Zephyr is a complete platform, with fixed rules for how the hardware is described and configured:
+
+```text
+  Zephyr
   ┌───────────────────────────────────────┐
   │  Kernel + Scheduler                   │
   │  Devicetree + Kconfig                 │
   │  GPIO, I2C, SPI, UART drivers         │
-  │  TCP/IP, BLE, USB, CAN               │
+  │  TCP/IP, BLE, USB, CAN                │
   │  Logging, Shell, Filesystem           │
   │  600+ board support packages          │
   └───────────────────────────────────────┘
 ```
 
-FreeRTOS gives you a lean kernel and maximum freedom. Zephyr gives you a complete platform with opinions about how hardware should be described and configured. Neither approach is inherently better; it depends on your project requirements.
+Neither is better in general. The choice depends on the project, and the last section of this lesson gives the criteria.
 
 ## Installing Zephyr
 
 <InArticleAd />
 
 
-Zephyr uses a meta-tool called `west` that handles workspace initialization, dependency management, building, and flashing. The installation process involves setting up west, fetching the Zephyr source tree, and installing the SDK (cross-compilation toolchains).
+Zephyr is too large to copy into each project, so it is installed once in a workspace on your PC and every application builds against it. One command-line tool, `west`, does the work: it downloads Zephyr and the modules it depends on, builds, and flashes. You install three things: west, the Zephyr source tree, and the SDK, which holds the compilers for each processor family.
 
 <Tabs>
 <TabItem label="Linux (Ubuntu/Debian)">
@@ -137,12 +141,12 @@ Zephyr uses a meta-tool called `west` that handles workspace initialization, dep
 3. Initialize the Zephyr workspace.
 
    ```bash
-   west init ~/zephyrproject
+   west init --mr v3.7.0 ~/zephyrproject
    cd ~/zephyrproject
    west update
    ```
 
-   This clones the Zephyr repository and all its module dependencies. The initial download is roughly 1 GB.
+   This clones the Zephyr repository and all its module dependencies. The initial download is roughly 1 GB. The `--mr v3.7.0` option selects the 3.7 LTS release, which matches the SDK version installed in step 5 and the board names used in this lesson. Board names and SDK requirements change between Zephyr releases.
 
 4. Install Python requirements.
 
@@ -179,7 +183,7 @@ Use Homebrew for system dependencies:
 ```bash
 brew install cmake ninja gperf python3 ccache qemu dtc wget libmagic
 pip3 install west
-west init ~/zephyrproject && cd ~/zephyrproject && west update
+west init --mr v3.7.0 ~/zephyrproject && cd ~/zephyrproject && west update
 pip3 install -r zephyr/scripts/requirements.txt
 ```
 
@@ -193,7 +197,7 @@ The recommended approach on Windows is to use the Chocolatey package manager or 
 ```powershell
 choco install cmake ninja gperf python git dtc-msys2
 pip install west
-west init C:\zephyrproject
+west init --mr v3.7.0 C:\zephyrproject
 cd C:\zephyrproject
 west update
 pip install -r zephyr\scripts\requirements.txt
@@ -206,7 +210,7 @@ pip install -r zephyr\scripts\requirements.txt
 Verify everything works by building the built-in blinky sample:
 ```bash
 cd ~/zephyrproject/zephyr
-west build -p always -b stm32_min_dev_blue samples/basic/blinky
+west build -p always -b stm32_min_dev@blue samples/basic/blinky
 ```
 If the build completes without errors, your toolchain is correctly configured.
 :::
@@ -216,7 +220,7 @@ If the build completes without errors, your toolchain is correctly configured.
 <InArticleAd />
 
 
-Every Zephyr application follows a standard directory layout. The build system expects certain files in specific locations.
+A Zephyr application answers three questions in three separate files: what the hardware is (the overlay), which features are built in (`prj.conf`), and what the program does (`main.c`). The build system expects them in fixed places.
 
 <FileTree>
 - traffic-light-zephyr/
@@ -228,7 +232,10 @@ Every Zephyr application follows a standard directory layout. The build system e
     - main.c
 </FileTree>
 
-**CMakeLists.txt** tells west where to find your source files and links your application against the Zephyr kernel. **prj.conf** is the Kconfig configuration file where you enable kernel features and drivers. The **boards/** directory contains devicetree overlays that customize pin assignments for specific boards. **src/main.c** is your application code.
+- `CMakeLists.txt` tells the build where your source files are and links your application with the Zephyr kernel.
+- `prj.conf` is the Kconfig file, where you switch kernel features and drivers on.
+- `boards/` holds the devicetree overlays, one for each board, with the pin assignments.
+- `src/main.c` is your application code.
 
 The minimal `CMakeLists.txt` for any Zephyr application looks like this:
 
@@ -240,11 +247,13 @@ project(traffic_light_zephyr)
 target_sources(app PRIVATE src/main.c)
 ```
 
-The `find_package(Zephyr)` call is where the magic happens. It pulls in the entire Zephyr build system, including the devicetree compiler, Kconfig processing, and toolchain configuration. Your application is built as a library (`app`) that gets linked against the Zephyr kernel.
+The `find_package(Zephyr)` line brings in the whole Zephyr build system: the devicetree compiler, the Kconfig processing, and the compiler settings. Your application is built as a library (`app`) and linked with the Zephyr kernel.
+
+### How West Builds Your Project
+
+The build has two stages. First the two descriptions are turned into files that C code can use:
 
 ```text
-  Zephyr Build Pipeline
-  ──────────────────────────────────────────
   Board .dts          prj.conf
   + your .overlay     (Kconfig)
        │                  │
@@ -253,31 +262,34 @@ The `find_package(Zephyr)` call is where the magic happens. It pulls in the enti
   │  dtc     │     │  Kconfig     │
   │ compiler │     │  processor   │
   └────┬─────┘     └──────┬───────┘
-       │                  │
        ▼                  ▼
-  devicetree_        .config
+  devicetree_          .config
   generated.h       (final config)
-       │                  │
-       └────────┬─────────┘
-                ▼
-         ┌────────────┐
-         │  CMake +   │
-         │  Compiler  │◄── src/main.c
-         └─────┬──────┘
-               ▼
-          zephyr.elf ──► west flash
 ```
 
-### How West Builds Your Project
+Then your code is compiled with them:
 
-When you run `west build`, the following happens:
+```text
+  devicetree_generated.h ──┐
+  .config ─────────────────┤
+  src/main.c ──────────────┤
+                           ▼
+                    ┌────────────┐
+                    │  CMake +   │
+                    │  compiler  │
+                    └─────┬──────┘
+                          ▼
+                     zephyr.elf ──► west flash
+```
+
+In detail, `west build` does this:
 
 <Steps>
 1. West invokes CMake, which reads your `CMakeLists.txt` and the Zephyr build system scripts.
 
-2. The devicetree compiler (dtc) merges the board's base `.dts` file with your overlay file to produce a final devicetree. This is compiled into a C header (`devicetree_generated.h`) containing macros for every node.
+2. The devicetree compiler (dtc) merges the board's base `.dts` file with your overlay. The result becomes a C header (`devicetree_generated.h`) with macros for every node.
 
-3. Kconfig processes your `prj.conf`, the board's default configuration, and all dependency rules to produce a final `.config` file. This determines which kernel features and drivers are compiled.
+3. Kconfig combines your `prj.conf`, the board's defaults, and the dependency rules into a final `.config` file, which decides which kernel features and drivers are compiled.
 
 4. The C compiler builds your source files along with the selected Zephyr kernel modules, drivers, and libraries.
 
@@ -289,13 +301,15 @@ When you run `west build`, the following happens:
 <InArticleAd />
 
 
-Devicetree is borrowed from the Linux kernel world. Instead of hardcoding register addresses and pin numbers in your C code, you describe the hardware in a separate `.dts` file. The build system compiles this description into C macros that your code references. If you move to a different board, you change the devicetree overlay; the C code stays the same.
+In the FreeRTOS traffic light, the line `#define LED_RED_PIN 0` and the register code around it tie the program to one chip and one pin. Move the LED, or change the chip, and you edit C code in many places.
+
+Devicetree separates the two. It is a text file that describes the hardware, in the way a wiring list describes a control panel: the program says "red lamp", and the list says which terminal the red lamp is on. Rewire the panel and you change the list, not the program. The idea comes from the Linux kernel. The build compiles the description (a `.dts` file) into C macros, and your code uses the macros. On another board you write another description, and the C code stays the same.
 
 ### Base DTS and Overlays
 
-Every board supported by Zephyr has a base `.dts` file that describes its hardware: the CPU, memory, peripherals, default pin configurations. When you build for `stm32_min_dev_blue`, Zephyr uses the file at `boards/arm/stm32_min_dev_blue/stm32_min_dev_blue.dts` as the starting point.
+You do not describe a whole board yourself. Every board that Zephyr supports has a base `.dts` file with its CPU, memory, peripherals, and default pins. When you build for `stm32_min_dev@blue` (board `stm32_min_dev`, revision `blue`), Zephyr starts from `boards/others/stm32_min_dev/stm32_min_dev_blue.dts`.
 
-Your application adds an overlay file that extends or overrides the base. Overlays live in your project's `boards/` directory, named to match the board identifier.
+Your application adds an overlay: a small file that adds to the base or changes it, here with the LEDs and buttons you wired. Overlays live in your project's `boards/` directory, and the file name must match the board (board name, an underscore, the revision: `stm32_min_dev_blue.overlay`).
 
 ### GPIO Overlay for Our Traffic Light
 
@@ -347,9 +361,13 @@ Here is the devicetree overlay that defines our three LEDs and two buttons on th
 
 ### How to Read This
 
-Each node (like `led_red`) describes a piece of hardware. The `compatible` property tells Zephyr which driver to use (`gpio-leds` is a built-in binding for simple GPIO-connected LEDs). The `gpios` property specifies the GPIO controller (`&gpioa`), pin number (`0`), and flags (`GPIO_ACTIVE_HIGH`).
+Each block in braces is a node and describes one piece of hardware (`led_red` is one LED). Three things are worth reading in a node:
 
-The `aliases` block gives short, portable names to each node. In your C code, you reference `DT_ALIAS(led_red)` instead of hardcoding a pin number. If you port to a different board, you write a new overlay with different pin assignments, and the C code compiles unchanged.
+- `compatible` tells Zephyr what kind of device this is, and so which driver to use. `gpio-leds` is the built-in kind for an LED on a GPIO pin.
+- `gpios` gives the connection: the port (`&gpioa`), the pin number (`0`), and flags. `GPIO_ACTIVE_HIGH` means the LED is on when the pin is high. The buttons are `GPIO_ACTIVE_LOW`: pressed means the pin is low.
+- The `aliases` block gives each node a short name that does not depend on the board.
+
+Your C code asks for `DT_ALIAS(led_red)` and never names a pin. (A hyphen in an alias, `led-red`, is written as an underscore in C.) For another board you write another overlay with other pins, and the C code compiles unchanged.
 
 ### Accessing Devicetree in C
 
@@ -365,14 +383,14 @@ static const struct gpio_dt_spec led_red = GPIO_DT_SPEC_GET(LED_RED_NODE, gpios)
 static const struct gpio_dt_spec btn_ped = GPIO_DT_SPEC_GET(BTN_PED_NODE, gpios);
 ```
 
-The `gpio_dt_spec` structure holds the GPIO controller device pointer, pin number, and configuration flags. You pass it directly to GPIO API functions. If the devicetree node does not exist (wrong alias name, missing overlay), the build fails with a clear error message rather than silently using a wrong pin.
+The `gpio_dt_spec` structure holds the port, the pin number, and the flags together, and you pass it to the GPIO functions. If the node does not exist (a wrong alias name, a missing overlay), the build fails with an error. The program can never run with a wrong pin by accident.
 
 ## Kconfig (prj.conf)
 
 <InArticleAd />
 
 
-Kconfig is Zephyr's build-time configuration system. It determines which kernel features, drivers, and subsystems are compiled into your firmware. The syntax is the same as the Linux kernel's Kconfig: `CONFIG_FEATURE=y` to enable, `# CONFIG_FEATURE is not set` to disable.
+Zephyr contains far more code than fits in a microcontroller: hundreds of drivers, several network stacks, a shell. A chip with 64 KB of flash can hold only what this product needs. Kconfig is the list of switches that decides what is compiled into your firmware. It works like an order form: what you do not tick is not built and costs no memory. The syntax comes from the Linux kernel: `CONFIG_FEATURE=y` switches a feature on, and a number sets a size (`CONFIG_MAIN_STACK_SIZE=1024`).
 
 ### prj.conf for the Traffic Light
 
@@ -404,24 +422,24 @@ CONFIG_LOG_DEFAULT_LEVEL=3
 |---------|-------------------------------|----------------------|
 | Enable preemption | `#define configUSE_PREEMPTION 1` | Enabled by default |
 | Max priorities | `#define configMAX_PRIORITIES 5` | `CONFIG_NUM_PREEMPT_PRIORITIES=16` |
-| Tick rate | `#define configTICK_RATE_HZ 1000` | `CONFIG_SYS_CLOCK_TICKS_PER_SEC=1000` (default) |
+| Tick rate | `#define configTICK_RATE_HZ 1000` | `CONFIG_SYS_CLOCK_TICKS_PER_SEC` (default depends on the board, often 10000 with the tickless kernel) |
 | Heap size | `#define configTOTAL_HEAP_SIZE 8192` | Managed by Zephyr's memory subsystem |
 | Stack overflow check | `#define configCHECK_FOR_STACK_OVERFLOW 2` | `CONFIG_THREAD_STACK_INFO=y` + `CONFIG_STACK_SENTINEL=y` |
 | GPIO driver | You write register-level code | `CONFIG_GPIO=y` |
 | Serial output | You write UART init code | `CONFIG_SERIAL=y` + `CONFIG_UART_CONSOLE=y` |
 
-The fundamental difference: FreeRTOS configuration is a C header included at compile time. Zephyr's Kconfig is processed by a separate tool that resolves dependencies automatically. If you enable `CONFIG_LOG`, Kconfig automatically pulls in the required subsystem dependencies without you listing them.
+The difference is in who checks the settings. `FreeRTOSConfig.h` is a C header, and nothing checks that its values agree with each other. Kconfig is a separate tool that knows which feature needs which: if you enable `CONFIG_LOG`, it enables what logging depends on without you listing it.
 
 ## Zephyr Threading Model
 
 <InArticleAd />
 
 
-Zephyr threads are functionally equivalent to FreeRTOS tasks. They have their own stack, a priority, and a scheduling state. The API names and creation patterns differ, but the underlying concepts are the same.
+A Zephyr thread is the same thing as a FreeRTOS task: it has its own stack, a priority, and a state (running, ready, blocked). The names differ, and two details can catch you: the stack size is in bytes, not words, and the priority numbers run the other way.
 
 ### Static Thread Creation with K_THREAD_DEFINE
 
-The most common pattern in Zephyr is to define threads at compile time:
+The usual pattern in Zephyr is to define threads at compile time:
 
 ```c
 /* Thread entry function */
@@ -444,7 +462,7 @@ K_THREAD_DEFINE(light_cycle_tid,       /* Thread ID variable name */
                 0);                     /* Delay before start (0 = immediate) */
 ```
 
-`K_THREAD_DEFINE` allocates the stack and thread structure at compile time. No heap allocation, no runtime failure. This is Zephyr's equivalent of FreeRTOS `xTaskCreateStatic`, but with a cleaner macro interface.
+`K_THREAD_DEFINE` reserves the stack and the thread structure at compile time, so nothing is taken from a heap and creation cannot fail at run time. It does the work of FreeRTOS `xTaskCreateStatic` in one macro.
 
 ### Dynamic Thread Creation with k_thread_create
 
@@ -464,7 +482,7 @@ k_tid_t tid = k_thread_create(&my_thread_data, my_stack, STACK_SIZE,
 
 ### Priority System
 
-Zephyr's priority scheme differs from FreeRTOS in an important way:
+This is the detail that causes most errors when FreeRTOS code is moved to Zephyr:
 
 | Priority Range | Type | Behavior |
 |---------------|------|----------|
@@ -472,7 +490,7 @@ Zephyr's priority scheme differs from FreeRTOS in an important way:
 | Zero and positive values (e.g., 0, 1, 5) | Preemptive | Can be preempted by higher-priority threads at any time. |
 | Lower number = higher priority | (Both types) | Priority 0 is the highest preemptive priority. Priority 5 is lower than priority 2. |
 
-This is the **opposite** of FreeRTOS, where a higher number means higher priority. In FreeRTOS the emergency task was priority 3 (highest). In Zephyr it will be priority 2 (lowest number among the three, therefore highest priority).
+This is the **opposite** of FreeRTOS, where a higher number means a higher priority. In FreeRTOS the emergency task had priority 3, the highest of the three. In Zephyr the emergency thread gets priority 2, the lowest number of the three (2, 4 and 5) and so the highest priority. If you copy the FreeRTOS numbers unchanged, the order of urgency is reversed and nothing warns you.
 
 ### Sleep Functions
 
@@ -487,7 +505,7 @@ This is the **opposite** of FreeRTOS, where a higher number means higher priorit
 <InArticleAd />
 
 
-Zephyr provides the same synchronization primitives as FreeRTOS, with different API names.
+Zephyr has the same tools for signalling and sharing as FreeRTOS (semaphores, mutexes, queues) under other names. One difference helps: most objects are defined with a macro at compile time, so there is no create call that can fail.
 
 ### Semaphores (k_sem)
 
@@ -512,12 +530,12 @@ k_mutex_lock(&led_mutex, K_FOREVER);
 k_mutex_unlock(&led_mutex);
 ```
 
-Zephyr mutexes support priority inheritance by default, which prevents the priority inversion problem discussed in earlier lessons.
+Zephyr mutexes have priority inheritance by default, which limits priority inversion (a low-priority task that holds a lock and so delays a high-priority task).
 
 ### Message Queues (k_msgq)
 
 ```c
-K_MSGQ_DEFINE(cmd_queue, sizeof(uint8_t), 10, 4);
+K_MSGQ_DEFINE(cmd_queue, sizeof(uint8_t), 10, 1);  /* align 1: item size must be a multiple of the alignment */
 
 uint8_t cmd = 0x01;
 k_msgq_put(&cmd_queue, &cmd, K_NO_WAIT);
@@ -552,7 +570,7 @@ k_msgq_get(&cmd_queue, &received, K_FOREVER);
 <InArticleAd />
 
 
-Zephyr's GPIO API is device-model based. You obtain a `gpio_dt_spec` from the devicetree and pass it to configuration and control functions. No register-level code, no vendor-specific HAL calls.
+This is where the devicetree is used. You take a `gpio_dt_spec` from the devicetree and pass it to the functions that configure and drive the pin. The same calls work on every chip that Zephyr supports, so there is no register code and no chip maker's library in your application.
 
 ### Configuring Outputs (LEDs)
 
@@ -594,14 +612,14 @@ gpio_init_callback(&btn_ped_cb_data, btn_ped_callback, BIT(btn_ped.pin));
 gpio_add_callback(btn_ped.port, &btn_ped_cb_data);
 ```
 
-The callback function runs in interrupt context, so it must be fast. Giving a semaphore is safe from ISR context in Zephyr. The thread waiting on that semaphore will wake up after the ISR completes.
+The callback runs inside the interrupt, so it must be short and must not sleep or wait. Giving a semaphore is allowed there, and Zephyr needs no separate FromISR function for it. The thread that waits on the semaphore wakes when the interrupt routine has finished, and does the slow work.
 
 ## Complete Traffic Light Controller on Zephyr
 
 <InArticleAd />
 
 
-Here is the full implementation. The circuit wiring is identical to Lesson 2 (PA0, PA1, PA2 for LEDs; PB0, PB1 for buttons on the STM32 Blue Pill).
+Here is the full implementation. The circuit wiring is identical to the FreeRTOS traffic light (PA0, PA1, PA2 for LEDs; PB0, PB1 for buttons on the STM32 Blue Pill).
 
 ### Devicetree Overlay
 
@@ -911,9 +929,9 @@ int main(void) {
 
 ### What Changed from the FreeRTOS Version
 
-The behavior is identical, but notice these structural differences:
+The behavior is identical. The structure is not:
 
-| Aspect | Lesson 2 (FreeRTOS) | This Lesson (Zephyr) |
+| Aspect | FreeRTOS version | Zephyr version |
 |--------|---------------------|----------------------|
 | Pin definitions | `#define LED_RED_PIN 0` (hardcoded) | `DT_ALIAS(led_red)` (from devicetree) |
 | GPIO init | Register-level (`GPIOA->CRL = ...`) | `gpio_pin_configure_dt()` |
@@ -925,27 +943,21 @@ The behavior is identical, but notice these structural differences:
 | Serial output | Manual UART init + `uart_send_string()` | `printk()` (console configured by Kconfig) |
 | Build system | Makefile with manual source lists | `west build` with CMake and Kconfig |
 
-The FreeRTOS version required 40+ lines of register-level GPIO and UART initialization. The Zephyr version replaces all of that with devicetree lookups and `gpio_pin_configure_dt()` calls. The tradeoff: you need to understand devicetree overlay syntax, and the Zephyr toolchain installation is heavier.
+The FreeRTOS version needed more than 40 lines of register code to set up the GPIO and the UART. The Zephyr version replaces them with devicetree names and `gpio_pin_configure_dt()` calls. The price is that you must learn the overlay syntax, and the Zephyr installation is much larger.
 
 ## FreeRTOS vs Zephyr: Side-by-Side
 
 <InArticleAd />
 
 
-This table extends beyond the traffic light to cover the broader differences you will encounter when choosing between the two.
+This table goes beyond the traffic light, to the differences that matter when you choose between the two. The function names are in the API comparison table above.
 
 | Category | FreeRTOS | Zephyr |
 |----------|----------|--------|
-| **Task/Thread Creation** | `xTaskCreate()` (dynamic), `xTaskCreateStatic()` (static) | `k_thread_create()` (dynamic), `K_THREAD_DEFINE` (static) |
-| **Delays** | `vTaskDelay()`, `vTaskDelayUntil()` | `k_msleep()`, `k_sleep()`, `k_usleep()` |
-| **Semaphores** | `xSemaphoreCreateBinary()`, `xSemaphoreGive/Take()` | `K_SEM_DEFINE()`, `k_sem_give/take()` |
-| **Mutexes** | `xSemaphoreCreateMutex()`, same give/take API | `K_MUTEX_DEFINE()`, `k_mutex_lock/unlock()` |
-| **Queues** | `xQueueCreate()`, `xQueueSend/Receive()` | `K_MSGQ_DEFINE()`, `k_msgq_put/get()` |
 | **Interrupt Handling** | `FromISR` variants (`xSemaphoreGiveFromISR`) | Same API from thread or ISR for semaphores |
 | **Build System** | Makefile, CMake, IDE (your choice) | `west` (wraps CMake, mandatory) |
 | **Hardware Abstraction** | None built-in (use vendor HAL or bare metal) | Devicetree + driver model |
-| **Memory Allocation** | 5 heap schemes (heap_1 through heap_5) | Kernel heap, memory slabs, memory pools |
-| **Licensing** | MIT | Apache 2.0 |
+| **Memory Allocation** | 5 heap schemes (heap_1 through heap_5) | Kernel heap (`k_malloc`), `k_heap`, memory slabs |
 | **Board Support** | Port layer per architecture (you configure) | 600+ boards with ready-made configs |
 | **Connectivity** | Add lwIP, NimBLE, etc. separately | Built-in networking, BLE, USB, CAN |
 | **Code Size (minimal)** | ~6 KB (kernel only) | ~20 KB (kernel + minimal drivers) |
@@ -967,10 +979,10 @@ This table extends beyond the traffic light to cover the broader differences you
 2. Build for the STM32 Blue Pill. The `-p always` flag forces a pristine build, removing any cached configuration from a previous board.
 
    ```bash
-   west build -p always -b stm32_min_dev_blue
+   west build -p always -b stm32_min_dev@blue
    ```
 
-   West looks for the overlay file at `boards/stm32_min_dev_blue.overlay` automatically based on the board name.
+   West looks for the overlay file at `boards/stm32_min_dev_blue.overlay` automatically based on the board name and revision.
 
 3. Flash the firmware via ST-Link.
 
@@ -1001,9 +1013,9 @@ This table extends beyond the traffic light to cover the broader differences you
 </Steps>
 
 :::note[Building for ESP32]
-To target ESP32 instead, create `boards/esp32_devkitc_wroom.overlay` with the appropriate GPIO pins (GPIO 16, 17, 18 for LEDs; GPIO 25, 26 for buttons) and build with:
+To target ESP32 instead, create `boards/esp32_devkitc_wroom_procpu.overlay` with the appropriate GPIO pins (GPIO 16, 17, 18 for LEDs; GPIO 25, 26 for buttons) and build with:
 ```bash
-west build -p always -b esp32_devkitc_wroom
+west build -p always -b esp32_devkitc_wroom/esp32/procpu
 west flash
 ```
 The C source code remains unchanged. Only the overlay and board name differ.
@@ -1014,7 +1026,7 @@ The C source code remains unchanged. Only the overlay and board name differ.
 <InArticleAd />
 
 
-There is no universally correct choice. The right RTOS depends on your project constraints.
+The right RTOS depends on the limits of your project.
 
 **Choose FreeRTOS when:**
 - You need the smallest possible code footprint (under 10 KB kernel)
@@ -1037,7 +1049,7 @@ There is no universally correct choice. The right RTOS depends on your project c
 - You need a full filesystem, user-space processes, or POSIX compatibility
 - Real-time response under 1 ms is not critical
 
-The skills transfer well between FreeRTOS and Zephyr. As this lesson demonstrates, the core concepts (threads, priorities, semaphores, mutexes, queues) are nearly identical. Learning one makes learning the other straightforward.
+What you learn on one carries over to the other: threads, priorities, semaphores, mutexes, and queues are nearly the same in both.
 
 ## Experiments
 
@@ -1046,19 +1058,19 @@ The skills transfer well between FreeRTOS and Zephyr. As this lesson demonstrate
 
 <CardGrid>
 <Card title="Experiment 1: Port the Sensor Pipeline" icon="pencil">
-Take the multi-stage sensor pipeline from Lesson 3 (queues and inter-task communication) and rewrite it using Zephyr's `k_msgq`. Create a producer thread that reads a simulated sensor value, a processing thread that applies a filter, and a display thread that prints the result. Use `K_MSGQ_DEFINE` for the queues and compare the code structure with the FreeRTOS version.
+Take the multi-stage sensor pipeline that you built with FreeRTOS queues and rewrite it using Zephyr's `k_msgq`. Create a producer thread that reads a simulated sensor value, a processing thread that filters it, and a display thread that prints the result. Define the queues with `K_MSGQ_DEFINE` and compare the code with the FreeRTOS version.
 </Card>
 
 <Card title="Experiment 2: Enable the Zephyr Shell" icon="pencil">
-Add `CONFIG_SHELL=y` and `CONFIG_SHELL_BACKEND_SERIAL=y` to `prj.conf`. The Zephyr shell gives you an interactive command line over UART at runtime. Register a custom shell command that prints the current traffic light state. This is far more powerful than `printk` for debugging deployed firmware.
+Add `CONFIG_SHELL=y` and `CONFIG_SHELL_BACKEND_SERIAL=y` to `prj.conf`. The Zephyr shell gives you an interactive command line over UART at runtime. Register a custom shell command that prints the current traffic light state.
 </Card>
 
 <Card title="Experiment 3: Use the Zephyr Logging Subsystem" icon="pencil">
-Replace all `printk` calls with the Zephyr LOG module. Add `#include <zephyr/logging/log.h>` and use `LOG_MODULE_REGISTER(traffic, LOG_LEVEL_INF)` at the top of `main.c`. Replace `printk` with `LOG_INF()`, `LOG_WRN()`, and `LOG_ERR()`. This adds automatic timestamps, log levels, and the ability to filter output per module at runtime.
+Replace all `printk` calls with the Zephyr LOG module. Add `#include <zephyr/logging/log.h>` and use `LOG_MODULE_REGISTER(traffic, LOG_LEVEL_INF)` at the top of `main.c`. Replace `printk` with `LOG_INF()`, `LOG_WRN()`, and `LOG_ERR()`. This adds timestamps, log levels, and a filter for each module.
 </Card>
 
 <Card title="Experiment 4: Build for a Different Board" icon="pencil">
-Pick a board you have available (nRF52840 DK, Nucleo F401RE, or any Zephyr-supported board) and create a new overlay file with the correct GPIO pins for that board. Build and flash without changing a single line of C code. This exercise demonstrates the power of the devicetree abstraction: hardware portability without `#ifdef` blocks.
+Pick a board you have available (nRF52840 DK, Nucleo F401RE, or any Zephyr-supported board) and create a new overlay file with the correct GPIO pins for that board. Build and flash without changing a line of C code.
 </Card>
 </CardGrid>
 

@@ -58,42 +58,42 @@ Each lesson follows a consistent cycle:
 
 <CardGrid>
   <Card title="Lesson 1: Real-Time Systems Concepts" icon="star">
-    [Real-Time Systems Concepts](./real-time-systems-concepts). Define hard, soft, and firm real-time. Measure jitter in bare-metal loops vs RTOS tasks. Understand worst-case execution time, scheduling theory, and rate-monotonic analysis. Build a jitter measurement rig.
+    [Real-Time Systems Concepts](/education/rtos-programming/real-time-systems-concepts/). Define hard, soft, and firm real-time. Measure jitter in bare-metal loops vs RTOS tasks. Understand worst-case execution time, scheduling theory, and rate-monotonic analysis. Build a jitter measurement rig.
     **Build:** Jitter measurement rig. **Hardware:** STM32 Blue Pill or ESP32 (from prior courses), LED.
   </Card>
 
   <Card title="Lesson 2: Tasks, Scheduling, and Context Switching" icon="document">
-    [Tasks, Scheduling, and Context Switching](./tasks-scheduling-context-switching). Explore task states, priority-based preemptive scheduling, time slicing, and the task control block. Understand stack allocation and context switch overhead. Build a priority-based traffic light controller.
+    [Tasks, Scheduling, and Context Switching](/education/rtos-programming/tasks-scheduling-context-switching/). Explore task states, priority-based preemptive scheduling, time slicing, and the task control block. Understand stack allocation and context switch overhead. Build a priority-based traffic light controller.
     **Build:** Traffic light controller. **Parts:** 3 LEDs (red, yellow, green), 2 push buttons.
   </Card>
 
   <Card title="Lesson 3: Queues and Inter-Task Communication" icon="document">
-    [Queues and Inter-Task Communication](./queues-inter-task-communication). Implement message queues, stream buffers, and event groups for passing data between tasks. Producer-consumer patterns, queue sizing, and blocking vs non-blocking sends. Build a sensor data pipeline with filtering.
+    [Queues and Inter-Task Communication](/education/rtos-programming/queues-inter-task-communication/). Implement message queues, stream buffers, and event groups for passing data between tasks. Producer-consumer patterns, queue sizing, and blocking vs non-blocking sends. Build a sensor data pipeline with filtering.
     **Build:** Sensor data pipeline. **Parts:** Potentiometer, SSD1306 OLED (reuse from prior courses).
   </Card>
 
   <Card title="Lesson 4: Semaphores, Mutexes, and Synchronization" icon="document">
-    [Semaphores, Mutexes, and Synchronization](./semaphores-mutexes-synchronization). Master binary and counting semaphores, mutexes with priority inheritance, and deadlock avoidance strategies. Build a multi-sensor I2C coordinator with mutex-protected bus access.
+    [Semaphores, Mutexes, and Synchronization](/education/rtos-programming/semaphores-mutexes-synchronization/). Master binary and counting semaphores, mutexes with priority inheritance, and deadlock avoidance strategies. Build a multi-sensor I2C coordinator with mutex-protected bus access.
     **Build:** Multi-sensor I2C coordinator. **Parts:** BME280 + one other I2C sensor (reuse from prior courses).
   </Card>
 
   <Card title="Lesson 5: Memory Management and Safety" icon="document">
-    [Memory Management and Safety](./memory-management-safety). Compare FreeRTOS heap allocation schemes (heap_1 through heap_5). Implement static allocation, memory pools, and stack watermarking. Explore MPU-based memory protection. Build a memory-safe command processor.
+    [Memory Management and Safety](/education/rtos-programming/memory-management-safety/). Compare FreeRTOS heap allocation schemes (heap_1 through heap_5). Implement static allocation, memory pools, and stack watermarking. Explore MPU-based memory protection. Build a memory-safe command processor.
     **Build:** Memory-safe command processor. **Parts:** Reuse existing.
   </Card>
 
   <Card title="Lesson 6: Software Timers and Interrupt Management" icon="document">
-    [Software Timers and Interrupt Management](./software-timers-interrupt-management). Configure software timers, deferred interrupt processing, and ISR-safe API calls. Understand critical sections, interrupt nesting, and the timer service task. Build a debounced multi-button input system.
+    [Software Timers and Interrupt Management](/education/rtos-programming/software-timers-interrupt-management/). Configure software timers, deferred interrupt processing, and ISR-safe API calls. Understand critical sections, interrupt nesting, and the timer service task. Build a debounced multi-button input system.
     **Build:** Debounced multi-button input system. **Parts:** 4 push buttons, LEDs.
   </Card>
 
   <Card title="Lesson 7: Debugging and Profiling RTOS Applications" icon="document">
-    [Debugging and Profiling RTOS Applications](./debugging-profiling-rtos-applications). Use Tracealyzer or SystemView to visualize task execution in real-time. Measure CPU load, detect stack overflows, find priority inversions, and profile queue throughput. Receive intentionally buggy RTOS firmware and diagnose every issue.
+    [Debugging and Profiling RTOS Applications](/education/rtos-programming/debugging-profiling-rtos-applications/). Use Tracealyzer or SystemView to visualize task execution in real-time. Measure CPU load, detect stack overflows, find priority inversions, and profile queue throughput. Receive intentionally buggy RTOS firmware and diagnose every issue.
     **Build:** RTOS bug hunt (deadlock, priority inversion, stack overflow). **Parts:** Reuse existing.
   </Card>
 
   <Card title="Lesson 8: Zephyr RTOS Introduction" icon="document">
-    [Zephyr RTOS Introduction](./zephyr-rtos-introduction). Set up the Zephyr build system with west. Learn devicetree, Kconfig, and Zephyr's threading model. Port the traffic light controller from Lesson 2 to Zephyr and compare the two RTOS approaches.
+    [Zephyr RTOS Introduction](/education/rtos-programming/zephyr-rtos-introduction/). Set up the Zephyr build system with west. Learn devicetree, Kconfig, and Zephyr's threading model. Port the traffic light controller from Lesson 2 to Zephyr and compare the two RTOS approaches.
     **Build:** Traffic light controller on Zephyr. **Parts:** Same as Lesson 2.
   </Card>
 </CardGrid>

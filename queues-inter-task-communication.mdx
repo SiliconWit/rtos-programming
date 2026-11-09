@@ -25,7 +25,7 @@ import { Card, CardGrid, Badge, Steps, LinkButton, FileTree } from '@astrojs/sta
 
 import RtosProgrammingComments from '../../../../components/rtos-programming/RtosProgrammingComments.astro';
 
-Tasks that run in isolation are rarely useful. Real embedded systems need tasks that exchange data: a sensor reader passes measurements to a filter, the filter passes cleaned values to a display, and each stage runs at its own pace without losing samples. FreeRTOS queues make this possible by providing thread-safe, fixed-size channels between tasks. In this lesson you will build a three-stage sensor pipeline where a potentiometer reading flows through an ADC producer, a moving-average filter, and finally onto an SSD1306 OLED display, all coordinated through queues and event groups. #FreeRTOS #Queues #ProducerConsumer
+One task reads a sensor every 10 ms, and another task needs much longer than that to redraw a display. If the two share one variable, the display misses readings, and it can read a value while that value is half written. A FreeRTOS queue removes both problems. It is a safe line of items with a fixed number of places between two tasks, so each task works at its own pace and no sample is lost. In this lesson you build a three-stage pipeline: a potentiometer reading passes from an ADC (analog-to-digital converter) task through a moving-average filter to an SSD1306 OLED display. #FreeRTOS #Queues #ProducerConsumer
 
 ## What We Are Building
 
@@ -80,26 +80,26 @@ void vTaskB(void *pvParameters) {
 }
 ```
 
-The `shared_counter++` statement compiles to three separate instructions on ARM: load the value from memory, add one, store the result back. If the RTOS scheduler preempts Task A between the load and the store, Task B reads the old value, increments it, and writes it back. When Task A resumes, it writes back its stale copy, overwriting Task B's increment entirely. After 10,000 iterations from each task you might see a counter of 15,000 instead of 20,000.
+The `shared_counter++` statement compiles to three separate instructions on ARM: load the value from memory, add one, store the result back. Suppose the scheduler preempts (pauses) Task A between the load and the store. Task B reads the old value, adds one, and writes it back. When Task A continues, it stores its own old copy plus one, and the count from Task B is lost. After 10,000 passes of each task the counter can show 15,000 where 20,000 is correct.
 
-This is a **race condition**. The `volatile` keyword does not fix it because volatile only prevents the compiler from caching the variable in a register; it does nothing about preemption between the load and store instructions. Disabling interrupts around every access would work but kills real-time responsiveness. FreeRTOS provides better tools: queues for passing data, and semaphores/mutexes (covered in Lesson 4) for protecting shared state.
+This is a **race condition**: the result depends on which task happens to run at which instant. The `volatile` keyword does not fix it. It only tells the compiler to read the variable from memory every time, and it does nothing about a pause between the load and the store. Disabling interrupts around every access works, but it delays every urgent interrupt. FreeRTOS has better tools: queues for passing data, and semaphores and mutexes (the subject of the lesson on synchronization) for protecting shared state.
 
 ## FreeRTOS Queues
 
 <InArticleAd />
 
 
-A FreeRTOS queue is a fixed-size FIFO (first in, first out) buffer managed by the kernel. Tasks push items in at one end and pull them out at the other. The kernel handles all synchronization internally, so you never need to disable interrupts or guard access yourself.
+A FreeRTOS queue is a FIFO (first in, first out) buffer of fixed size, managed by the kernel (the core of FreeRTOS). It works like a line of people at a counter: the first to arrive is the first served. Unlike that line, it has a fixed number of places, and when all are taken the next arrival must wait or leave. Tasks put items in at one end and take them out at the other. The kernel guards every access, so you never disable interrupts yourself.
 
 ### Key Properties
 
 | Property | Detail |
 |----------|--------|
-| Fixed depth | Set at creation time, cannot be resized |
-| Fixed item size | Every slot holds the same number of bytes |
-| Copy semantics | Data is copied into the queue on send and copied out on receive. The original variable can be reused immediately |
-| Thread-safe | Send and receive are atomic from the caller's perspective |
-| Blocking | A task can block (sleep) until space is available or data arrives |
+| Fixed depth | The number of places is set at creation and cannot change |
+| Fixed item size | Every place holds the same number of bytes |
+| Data is copied | A send copies the data into the queue and a receive copies it out. The sender can reuse its variable at once |
+| Safe between tasks | A send or a receive cannot be interrupted halfway by another task |
+| Blocking | A task can block (sleep, using no CPU time) until a place is free or data arrives |
 
 ### Creating a Queue
 
@@ -115,7 +115,7 @@ if (xQueue == NULL) {
 }
 ```
 
-The `xQueueCreate` call allocates memory for the queue structure plus `depth * item_size` bytes of storage from the FreeRTOS heap. If your item is a large struct, consider queuing a pointer instead (but then you must ensure the pointed-to memory stays valid until the receiver reads it).
+The `xQueueCreate` call takes memory for the queue structure plus `depth * item_size` bytes of storage from the FreeRTOS heap (the pool of memory that FreeRTOS gives out at run time). If your item is a large struct, you can queue a pointer to it. Then the queue copies only the pointer, and you must keep the memory it points to unchanged until the receiver has read it.
 
 ### Sending to a Queue
 
@@ -137,7 +137,7 @@ if (xQueueSend(xQueue, &adc_reading, 0) != pdPASS) {
 }
 ```
 
-The third parameter is the **block time** in ticks. Setting it to `portMAX_DELAY` means the calling task sleeps until a slot opens. Setting it to `0` means try once and return immediately. Any value in between is a timeout.
+The third parameter is the **block time** in ticks (one tick is one period of the scheduler's timer, 1 ms in this lesson). It is how long the task is willing to wait when the queue is full. `portMAX_DELAY` means sleep until a place is free. `0` means try once and return at once. Any value between is a timeout.
 
 ### Receiving from a Queue
 
@@ -150,16 +150,16 @@ if (xQueueReceive(xQueue, &received_value, portMAX_DELAY) == pdPASS) {
 }
 ```
 
-`xQueueReceive` removes the item from the queue. If you want to look at the front item without removing it, use `xQueuePeek` instead. This is useful when one consumer needs to inspect data before deciding whether to process it.
+`xQueueReceive` removes the item from the queue. To read the front item and leave it in the queue, use `xQueuePeek`.
 
 ## Producer-Consumer Pattern
 
 <InArticleAd />
 
 
-The producer-consumer pattern is the most common use of queues. One task generates data, another task processes it, and the queue sits between them as a buffer. Neither task needs to know the other's timing. If the producer runs faster than the consumer, the queue absorbs bursts. If the consumer runs faster, it simply blocks until more data arrives.
+The producer-consumer pattern is the most common use of queues. One task (the producer) makes data, another task (the consumer) processes it, and the queue between them is a buffer. Neither task needs to know the timing of the other. If the producer is faster for a short time, the queue holds the extra items. If the consumer is faster, it blocks until more data arrives.
 
-```
+```text
 ┌──────────┐    ┌──────────┐    ┌──────────┐
 │ Producer │───>│  Queue   │───>│ Consumer │
 │ (ADC)    │    │ (FIFO)   │    │ (Filter) │
@@ -190,10 +190,10 @@ void vConsumerTask(void *pvParameters) {
 }
 ```
 
-The consumer has no `vTaskDelay` because `xQueueReceive` with `portMAX_DELAY` already puts the task to sleep when the queue is empty. The task wakes exactly when new data arrives.
+The consumer has no `vTaskDelay`, because `xQueueReceive` with `portMAX_DELAY` already puts the task to sleep when the queue is empty. The task wakes at the moment new data arrives.
 
 ```text
-  Multi-Stage Pipeline with Queues
+  One stage, and the inside of its queue
   ─────────────────────────────────────────
   ┌──────────┐ uint16 ┌──────────┐ uint16
   │ Producer ├───────►│  Queue   ├───────►
@@ -214,7 +214,9 @@ The consumer has no `vTaskDelay` because `xQueueReceive` with `portMAX_DELAY` al
 <InArticleAd />
 
 
-Choosing the right queue depth is a design decision, not a guess. Too shallow and you lose data during bursts. Too deep and you waste RAM and add latency.
+You can calculate the queue depth. A queue that is too shallow loses data during bursts. A queue that is too deep wastes RAM and lets old data wait a long time. A queue covers only a temporary difference in speed: if the consumer is slower than the producer on average, a queue of any depth fills in the end.
+
+Example: a consumer that stops for 120 ms while the producer sends every 10 ms needs $120 / 10 = 12$ places, plus a small margin.
 
 ### Rules of Thumb
 
@@ -222,12 +224,12 @@ Choosing the right queue depth is a design decision, not a guess. Too shallow an
 |----------|-------------------|
 | Producer and consumer run at the same average rate | 2 to 4 items (just smoothing jitter) |
 | Producer has periodic bursts | Burst size + small margin |
-| Consumer occasionally stalls (display update, flash write) | Stall duration / producer period |
+| Consumer occasionally stalls (display update, flash write) | $\text{stall duration} / \text{producer period}$ |
 | Memory is very tight | 1 (pure synchronization, no buffering) |
 
 ### What Happens on Overflow
 
-The behavior depends entirely on the timeout you pass to `xQueueSend`:
+What happens when the queue is full depends on the timeout you pass to `xQueueSend`:
 
 ```c
 /* Strategy 1: Block forever. Producer waits until consumer catches up. */
@@ -246,22 +248,22 @@ if (xQueueSend(xQueue, &val, 0) != pdPASS) {
 }
 ```
 
-For the sensor pipeline in this lesson, we use a depth of 16 with a bounded timeout. If the filter task falls behind by more than 160 ms worth of samples (16 items at 10 ms each), the producer logs a miss and keeps running.
+The sensor pipeline in this lesson uses a depth of 16 with a bounded timeout. If the filter task falls behind by more than 160 ms of samples (16 items at 10 ms each), the producer counts a miss and continues.
 
 ### Overwrite Mode
 
-FreeRTOS also provides `xQueueOverwrite`, which works only on queues of depth 1. It always writes the latest value, overwriting whatever was there. This is useful for "latest value" patterns where you always want the most recent sensor reading and never need history.
+FreeRTOS also has `xQueueOverwrite`, which works only on queues of depth 1. It always writes the latest value over the one that was there. Use it when you want only the most recent sensor reading and never the history.
 
 ## Stream Buffers and Message Buffers
 
 <InArticleAd />
 
 
-Queues are ideal when every item has the same size. For variable-length data, FreeRTOS provides two alternatives introduced in version 10.
+A queue needs every item to have the same size. For data of variable length, FreeRTOS (from version 10) has two other buffers.
 
 ### Stream Buffers
 
-A stream buffer is a byte-level FIFO, similar to a UART receive ring buffer. It has no concept of discrete messages; the reader pulls however many bytes it wants. This makes stream buffers efficient for forwarding raw byte streams, like UART data from a GPS module or a serial console.
+A stream buffer is a FIFO of single bytes, like the receive buffer of a serial port (UART). It has no messages: the reader takes as many bytes as it wants. It suits raw byte streams, such as serial data from a GPS module. In the example below the writer is an interrupt service routine (ISR), the function that runs when the serial port receives data.
 
 ```c
 StreamBufferHandle_t xStream;
@@ -277,11 +279,11 @@ size_t bytes_read = xStreamBufferReceive(xStream, buf, sizeof(buf),
                                           pdMS_TO_TICKS(100));
 ```
 
-The **trigger level** sets the minimum number of bytes that must be in the buffer before a blocked reader wakes up. A trigger of 1 means wake on the first byte. A trigger of 64 means wait until at least 64 bytes are available, which reduces context switches for bulk transfers.
+The **trigger level** is the number of bytes that must be in the buffer before a blocked reader wakes. A trigger of 1 wakes the reader on the first byte. A trigger of 64 wakes it only when 64 bytes are waiting, so the CPU switches tasks less often during a large transfer.
 
 ### Message Buffers
 
-A message buffer wraps a stream buffer but adds a 4-byte length header before each message. This lets you send variable-length messages where the reader always gets one complete message at a time.
+A message buffer is a stream buffer that writes a 4-byte length before each message. You can send messages of different lengths, and the reader always gets one complete message at a time.
 
 ```c
 MessageBufferHandle_t xMsgBuf;
@@ -298,7 +300,7 @@ size_t len = xMessageBufferReceive(xMsgBuf, rx_buf, sizeof(rx_buf),
 ```
 
 ```text
-  IPC Mechanism Selection Guide
+  Which mechanism carries the data?
   ─────────────────────────────────────────
   Fixed-size items?
     YES ──► Queue (xQueueSend / xQueueReceive)
@@ -328,7 +330,7 @@ size_t len = xMessageBufferReceive(xMsgBuf, rx_buf, sizeof(rx_buf),
 <InArticleAd />
 
 
-Sometimes you do not need to pass data between tasks; you just need to signal that something happened. FreeRTOS event groups let multiple tasks set and wait on individual flag bits within a shared 24-bit (or 8-bit on small ports) word.
+Sometimes a task has no data to pass and only needs to say that something happened. An event group is a set of flags for that purpose: one shared word of 24 bits (8 bits on small ports), in which any task can set a bit and any task can sleep until chosen bits are set.
 
 ### Creating and Using Event Groups
 
@@ -370,11 +372,11 @@ if (bits & EVT_RAW_DATA_READY) {
 }
 ```
 
-The `pdTRUE` parameter means the kernel automatically clears the bit after the waiting task unblocks. This prevents stale signals. The `pdFALSE` parameter means wait for ANY of the specified bits. If you set it to `pdTRUE`, the task would wait until ALL specified bits are set, which is useful for synchronizing multiple conditions.
+The first `pdTRUE` tells the kernel to clear the bit when the waiting task wakes, so an old signal is not seen twice. The `pdFALSE` after it means wait for ANY of the listed bits. With `pdTRUE` in that place, the task waits until ALL the listed bits are set.
 
 ### Multi-Task Synchronization
 
-Event groups shine when a task must wait for several conditions:
+Event groups are most useful when a task must wait for several conditions:
 
 ```c
 /* Display task waits for BOTH filtered data AND a display-ready signal */
@@ -429,7 +431,7 @@ EventBits_t bits = xEventGroupWaitBits(
 <InArticleAd />
 
 
-We need a minimal I2C driver for the SSD1306 to draw a bar graph. This is not a full graphics library; it handles initialization, clearing the display, drawing a filled rectangle (the bar), and writing a single line of text using a basic 5x7 font.
+The display task needs a small I2C driver for the SSD1306 to draw a bar graph. It is not a full graphics library. It initializes the display, clears it, draws a filled rectangle (the bar), and writes one line of digits in a 5x7 font.
 
 ### Minimal Driver Interface
 
@@ -457,6 +459,8 @@ void ssd1306_draw_string(uint8_t x, uint8_t page, const char *str);
 
 ```c
 /* ssd1306.c */
+#include "FreeRTOS.h"   /* on ESP-IDF: "freertos/FreeRTOS.h" */
+#include "task.h"       /* on ESP-IDF: "freertos/task.h" (for vTaskDelay) */
 #include "ssd1306.h"
 #include "i2c.h"
 #include <string.h>
@@ -569,14 +573,14 @@ void ssd1306_draw_string(uint8_t x, uint8_t page, const char *str) {
 }
 ```
 
-For a more complete driver (full ASCII font, graphics primitives), the popular `ssd1306` library by Aleksei Loginov works well with both STM32 and ESP32. The minimal version above keeps the focus on FreeRTOS queues rather than display code.
+For a complete driver (full ASCII font, graphics functions), the `ssd1306` library by Aleksei Loginov works with both STM32 and ESP32.
 
 ## Complete Sensor Pipeline
 
 <InArticleAd />
 
 
-This is the full application. Three tasks communicate through two queues and an event group. The producer reads the ADC at 100 Hz, the filter computes an 8-sample moving average, and the display task renders a bar graph at roughly 20 Hz. Serial output logs queue fill levels so you can see the pipeline in action.
+This is the full application. Three tasks communicate through two queues and an event group. The producer reads the ADC at 100 Hz, the filter calculates a moving average (the mean of the last 8 samples, which smooths noise), and the display task draws a bar graph at about 20 Hz. The serial output shows how full each queue is.
 
 <Tabs>
 <TabItem label="STM32 Blue Pill">
@@ -682,6 +686,7 @@ static void vFilterTask(void *pvParameters) {
                             pdTRUE, pdFALSE, portMAX_DELAY);
 
         /* Drain all available items from queue_raw */
+        /* (timeout 0: the loop ends as soon as the queue is empty) */
         while (xQueueReceive(queue_raw, &raw_val, 0) == pdPASS) {
             window[idx] = raw_val;
             idx = (idx + 1) % FILTER_WINDOW;
@@ -965,29 +970,39 @@ void app_main(void) {
 }
 ```
 
-Note the key ESP32 differences: the ESP-IDF provides its own ADC and I2C drivers, stack sizes are larger (ESP32 tasks need at least 2048 bytes), and `app_main` replaces the bare-metal `main` because the ESP-IDF scheduler is already running when `app_main` is called.
+The ESP32 version differs in three ways: ESP-IDF has its own ADC and I2C drivers, the stacks are larger (an ESP32 task needs at least 2048 bytes), and `app_main` replaces `main` because the ESP-IDF scheduler is already running when `app_main` is called.
 
 </TabItem>
 </Tabs>
 
 ### Pipeline Data Flow
 
-```
-┌───────────┐  uint16_t  ┌───────────┐  uint16_t  ┌───────────┐
-│ Producer  │──────────>│  Filter   │──────────>│  Display  │
-│ (ADC,     │ queue_raw │ (moving   │ queue_filt│ (OLED bar │
-│  100 Hz)  │ depth=16  │  average) │ depth=16  │  graph)   │
-│ Priority 2│           │ Priority 2│           │ Priority 1│
-└───────────┘           └───────────┘           └───────────┘
-       │                      │                      │
-       └──── EVT_RAW_READY ──>│                      │
-                              └── EVT_FILTERED_READY >│
+```text
+┌──────────┐ queue_raw ┌──────────┐ queue_filt ┌──────────┐
+│ Producer │──────────►│  Filter  │───────────►│ Display  │
+│ ADC      │ depth 16  │ moving   │ depth 16   │ OLED bar │
+│ 100 Hz   │           │ average  │            │ graph    │
+│ prio 2   │           │ prio 2   │            │ prio 1   │
+└────┬─────┘           └─▲──┬─────┘            └─▲────────┘
+     └── EVT_RAW_READY ──┘  └─ EVT_FILTERED_READY┘
 ```
 
-The event group bits add an extra signaling layer on top of the queues. The filter task does not spin-poll `xQueueReceive`; it sleeps until `EVT_RAW_READY` is set, then drains whatever is available. This keeps CPU usage minimal.
+The queues carry the data and the event group bits carry the signal "new data is waiting". The filter task does not ask the queue again and again. It sleeps until `EVT_RAW_READY` is set, then takes everything that is in the queue.
+
+The display task has the lowest priority and is slow: it sends a whole frame over I2C. That does not disturb the sampling, because every 10 ms the producer preempts it and the filter follows:
+
+```text
+  time       0 ms      10 ms     20 ms     30 ms
+  Producer   █         █         █         █
+  Filter      █         █         █         █
+  Display    ░░▓▓▓▓▓▓▓▓░░▓▓▓▓▓▓▓▓░░▓▓▓▓▓▓▓▓░░▓▓▓
+  █ runs for a short time (priority 2)
+  ▓ display task sends a frame (priority 1)
+  ░ display task is preempted while a sample passes
+```
 
 :::tip[Instrument it]
-A queue is the backbone of a reliable monitor. One task does nothing but read the sensor on a strict schedule and drop each sample into the queue; another drains it to an SD card, a screen, or a radio. That decoupling is why a slow flush or a network stall never makes you miss a reading: the sampler keeps its timing while the consumer catches up. Size the queue for the worst-case burst, and the device captures every event it should before it [sends them onward](/education/iot-systems/) to [siliconwit.io](https://siliconwit.io).
+A reliable monitor is built on a queue. One task only reads the sensor on a strict schedule and puts each sample into the queue. Another task takes the samples out and writes them to an SD card, a screen, or a radio. Because the two are separate, a slow write or a network stop does not make you miss a reading: the sampling task keeps its timing while the consumer recovers. Size the queue for the longest stop you expect, and the device keeps every event before it [sends them onward](/education/iot-systems/) to [siliconwit.io](https://siliconwit.io).
 :::
 
 ## Breaking It: Queue Overflow
@@ -995,11 +1010,11 @@ A queue is the backbone of a reliable monitor. One task does nothing but read th
 <InArticleAd />
 
 
-The best way to understand queue sizing is to deliberately break the pipeline. Make the filter task artificially slow so the producer fills the raw queue faster than the filter can drain it.
+To understand queue sizing, break the pipeline on purpose. Make the filter task slow, so that the producer fills the raw queue faster than the filter empties it.
 
 ### Step 1: Slow Down the Filter
 
-Add a 50 ms delay inside the filter loop so it processes at most 20 samples per second, while the producer pushes 100 per second:
+Add a 50 ms delay inside the filter loop so it processes at most 20 samples per second, while the producer pushes 100 per second. In every 50 ms the producer adds 5 samples and the filter removes 1, so the raw queue gains about 4 items per 50 ms and is full after about 200 ms:
 
 ```c
 static void vFilterTask_Slow(void *pvParameters) {
@@ -1036,26 +1051,27 @@ static void vFilterTask_Slow(void *pvParameters) {
 
 ### Step 2: Observe the Serial Output
 
-You will see the `Q0` (raw queue fill level) climb steadily from 0 toward 16, and the `miss` counter start incrementing once the queue is full:
+You will see the `Q0` (raw queue fill level) climb steadily from 0 toward 16, and the `miss` counter start incrementing once the queue is full (about 4 lost samples per 50 ms line; your exact steps depend on how long one display update takes):
 
 ```
-ADC:2048 Q0:0  Q1:0 miss:0/0
-ADC:2050 Q0:5  Q1:0 miss:0/0
-ADC:2047 Q0:10 Q1:0 miss:0/0
-ADC:2051 Q0:16 Q1:1 miss:0/0
-ADC:2049 Q0:16 Q1:1 miss:3/0
-ADC:2052 Q0:16 Q1:1 miss:8/0
+ADC:2048 Q0:0 Q1:0 miss:0/0
+ADC:2050 Q0:4 Q1:0 miss:0/0
+ADC:2047 Q0:8 Q1:0 miss:0/0
+ADC:2051 Q0:12 Q1:0 miss:0/0
+ADC:2049 Q0:16 Q1:0 miss:0/0
+ADC:2052 Q0:16 Q1:0 miss:4/0
+ADC:2050 Q0:16 Q1:0 miss:8/0
 ```
 
 ### Step 3: Fix It
 
 Three approaches, in order of preference:
 
-1. **Fix the root cause.** Remove the artificial delay. If the filter is genuinely slow, optimize its algorithm (use a running sum instead of recomputing the entire window each time).
+1. **Fix the root cause.** Remove the added delay. If a real filter is too slow, make its algorithm faster (keep a running sum, so the whole window is not added again for each sample).
 
-2. **Increase queue depth.** If bursts are temporary, a deeper queue absorbs them. But this only delays the problem if the average rate mismatch is permanent.
+2. **Increase queue depth.** A deeper queue holds a temporary burst. If the consumer is slower on average, a deeper queue only overflows later.
 
-3. **Throttle the producer.** If you cannot speed up the consumer, the producer must slow down or skip samples. Use `xQueueSend` with a zero timeout and accept that some samples will be dropped.
+3. **Slow the producer.** If the consumer cannot be made faster, the producer must send less often or skip samples. Use `xQueueSend` with a zero timeout and accept that some samples are dropped.
 
 ## Project Structure
 
@@ -1138,7 +1154,7 @@ framework = espidf
 </CardGrid>
 
 :::tip[Next Lesson]
-In [Lesson 4: Semaphores, Mutexes, and Synchronization](/education/rtos-programming/semaphores-mutexes-synchronization), you will tackle the next layer of RTOS coordination. When multiple tasks share a resource (like the I2C bus), queues alone are not enough. You will learn binary semaphores, counting semaphores, mutexes with priority inheritance, and deliberately trigger priority inversion and deadlock to understand why these primitives exist.
+A queue passes data, but it does not help when several tasks must share one resource such as the I2C bus. [Semaphores, mutexes, and synchronization](/education/rtos-programming/semaphores-mutexes-synchronization) covers that case: binary and counting semaphores, mutexes with priority inheritance, and two faults that you will cause on purpose, priority inversion and deadlock.
 :::
 
 <RtosProgrammingComments />

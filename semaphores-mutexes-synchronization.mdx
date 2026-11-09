@@ -25,12 +25,12 @@ import { Card, CardGrid, Badge, Steps, LinkButton, FileTree } from '@astrojs/sta
 
 import RtosProgrammingComments from '../../../../components/rtos-programming/RtosProgrammingComments.astro';
 
-When two tasks try to read from the same I2C bus at the same time, data gets corrupted. When three tasks share that bus at different priorities, you can get priority inversion where the highest-priority task waits behind the lowest. These are not theoretical problems; they crash real products and famously stalled the Mars Pathfinder rover. In this lesson you will wire up multiple I2C sensors, let their reading tasks collide without protection, observe the corruption, then fix it with mutexes that include priority inheritance. You will also deliberately create a deadlock and learn the patterns that prevent it. #FreeRTOS #Mutexes #Synchronization
+Two tasks that use the same I2C bus at the same moment both read wrong data, and the fault appears only now and then, so it is hard to find. The cure is a lock, and a lock brings two faults of its own. A high-priority task can be held behind a lower-priority one (priority inversion, the fault that reset the Mars Pathfinder lander again and again). Two tasks can also stop each other for ever (deadlock). In this lesson you protect a shared I2C bus with a mutex, then cause priority inversion and deadlock on purpose, so that you can recognise both and prevent them. #FreeRTOS #Mutexes #Synchronization
 
 ## What We Are Building
 
 <Card title="Multi-Sensor I2C Coordinator" icon="star">
-Three FreeRTOS tasks each read from a different I2C sensor (temperature, humidity, pressure from a BME280, plus a second I2C sensor). All sensors share one I2C bus. A mutex protects bus access, and priority inheritance prevents inversion. A demo mode lets you deliberately trigger deadlock and priority inversion so you can see them happen and understand the fixes.
+Three FreeRTOS tasks each read one measurement (temperature, humidity, pressure) from a BME280 sensor, and all three use one I2C bus. A mutex protects the bus, and priority inheritance prevents inversion. Demo modes let you cause priority inversion and deadlock on purpose, see them in the serial output, and apply the fixes. A second I2C sensor can share the bus, but the listed program reads only the BME280.
 </Card>
 
 **Project specifications:**
@@ -52,7 +52,7 @@ Three FreeRTOS tasks each read from a different I2C sensor (temperature, humidit
 |-----|-----------|----------|-------|
 | U1 | STM32 Blue Pill or ESP32 DevKit | 1 | Reuse from prior courses |
 | U2 | BME280 breakout (I2C) | 1 | Temperature, humidity, pressure |
-| U3 | Additional I2C sensor (e.g., BH1750, MPU6050) | 1 | Reuse from prior courses |
+| U3 | Additional I2C sensor (e.g., BH1750, MPU6050) | 1 | Optional: the listed program does not read it |
 | - | Breadboard and jumper wires | 1 set | For prototyping |
 
 ## The I2C Bus Collision Problem
@@ -60,16 +60,16 @@ Three FreeRTOS tasks each read from a different I2C sensor (temperature, humidit
 <InArticleAd />
 
 
-I2C is a shared bus. Only one master transaction can use the SDA and SCL lines at a time. When two FreeRTOS tasks both initiate I2C reads without coordination, the following sequence occurs:
+I2C is a shared bus: two wires, SDA for data and SCL for the clock, that connect the microcontroller to several chips. Only one transfer can use the wires at a time. It is like one telephone line shared by a whole office: a second person who starts to speak in the middle of a call ruins both conversations. When two FreeRTOS tasks start I2C reads with no agreement between them, this happens:
 
 <Steps>
-1. **Task A begins an I2C read.** It sends a START condition, clocks out the slave address byte (0x76 for BME280), and begins receiving the first data byte.
+1. **Task A begins an I2C read.** It sends a START condition, sends the address of the sensor (0x76 for the BME280), and begins to receive the first data byte.
 
-2. **The scheduler preempts Task A.** A higher-priority task becomes ready, or the time slice expires. Task A is suspended mid-transaction. The I2C peripheral is partway through a multi-byte read. SDA and SCL are in an undefined state from the bus protocol's perspective.
+2. **The scheduler preempts Task A.** A higher-priority task becomes ready, or the time slice of Task A ends. Task A is paused in the middle of a read of several bytes, and the bus is left in the middle of a transfer.
 
-3. **Task B starts its own I2C read.** It calls the I2C driver, which sends a new START condition on the same bus. The slave device that was mid-response to Task A sees an unexpected START. Depending on the slave's state machine, it may release SDA, hold it low, or ignore the new address entirely.
+3. **Task B starts its own I2C read.** The I2C driver sends a new START condition on the same bus. The sensor was in the middle of its answer to Task A and now sees a START it did not expect. It may release SDA, hold SDA low, or ignore the new address.
 
-4. **Data corruption occurs.** Task B reads bytes that are a mix of its own response and leftover bits from Task A's interrupted transaction. Task A, when it resumes, tries to continue clocking data from a slave that has already reset or moved to a different register. Both tasks get garbage values.
+4. **Both tasks read wrong data.** Task B reads bytes that mix its own answer with the rest of the answer to Task A. Task A, when it continues, clocks data from a sensor that has already started again or moved to another register.
 </Steps>
 
 ```text
@@ -85,9 +85,9 @@ I2C is a shared bus. Only one master transaction can use the SDA and SCL lines a
   the bus transaction was interrupted.
 ```
 
-This is not a rare edge case. With three tasks reading at different rates (500 ms, 1000 ms, 2000 ms), collisions happen within seconds. The symptoms are intermittent: sometimes the temperature reads as -40 C, sometimes the humidity jumps to 255%, sometimes the I2C bus locks up entirely and requires a power cycle.
+This is not rare. With three tasks reading at different rates (500 ms, 1000 ms, 2000 ms), collisions happen within seconds. The symptoms come and go: the temperature reads -40 C, or the humidity jumps to 255%, or the I2C bus stops completely until the power is switched off and on.
 
-The solution is to ensure only one task accesses the I2C bus at a time. FreeRTOS provides several synchronization primitives for this, each suited to different situations.
+The solution is to let only one task use the I2C bus at a time. FreeRTOS has several synchronization primitives for this: kernel objects that make one task wait for another. Each fits a different situation.
 
 ```text
   Mutex-Protected I2C Access
@@ -106,7 +106,7 @@ The solution is to ensure only one task accesses the I2C bus at a time. FreeRTOS
 <InArticleAd />
 
 
-A binary semaphore is the simplest synchronization primitive. It has two states: available (1) or unavailable (0). Unlike a mutex, it has no concept of ownership; any task can give it and any task can take it.
+A binary semaphore is the simplest synchronization primitive. Think of one token on a table. To give the semaphore is to put the token down, and to take it is to pick the token up. A task that finds no token waits until one is put down. The semaphore has two states: available (1) or unavailable (0). It has no owner: any task can give it and any task can take it.
 
 ### API Overview
 
@@ -126,9 +126,9 @@ BaseType_t result = xSemaphoreTake(xSemaphore, pdMS_TO_TICKS(100));
 
 ### When to Use Binary Semaphores
 
-Binary semaphores are best for **signaling** between tasks or from an ISR to a task. They are not ideal for protecting shared resources because they lack ownership tracking.
+Binary semaphores are best for **signaling**: one task, or an interrupt service routine (ISR), tells another task that something happened. They are a poor lock for a shared resource, because they have no owner.
 
-The classic use case is ISR-to-task notification:
+The usual case is a signal from an ISR to a task:
 
 ```c
 /* ISR: data is ready, wake the processing task */
@@ -137,7 +137,7 @@ void EXTI0_IRQHandler(void)
     BaseType_t xHigherPriorityTaskWoken = pdFALSE;
 
     /* Clear the interrupt flag */
-    EXTI->PR |= EXTI_PR_PR0;
+    EXTI->PR = EXTI_PR_PR0;   /* write 1 to clear only this flag */
 
     /* Signal the waiting task */
     xSemaphoreGiveFromISR(xSemaphore, &xHigherPriorityTaskWoken);
@@ -160,7 +160,7 @@ void vDataProcessingTask(void *pvParameters)
 }
 ```
 
-Notice `xSemaphoreGiveFromISR` instead of `xSemaphoreGive`. All FreeRTOS API calls from within an ISR must use the `FromISR` variant, which never blocks and accepts the `xHigherPriorityTaskWoken` parameter for deferred context switching.
+The ISR calls `xSemaphoreGiveFromISR`, not `xSemaphoreGive`. Every FreeRTOS call inside an ISR must be the `FromISR` version, which never blocks. Its `xHigherPriorityTaskWoken` parameter reports whether the call woke a task of higher priority, so that the switch to that task happens as the ISR ends.
 
 :::caution[Binary Semaphore Pitfall]
 A binary semaphore created with `xSemaphoreCreateBinary()` starts in the **empty** state. You must call `xSemaphoreGive()` once before any task can successfully take it, unless you want the first `xSemaphoreTake()` to block until some other task or ISR gives it.
@@ -171,7 +171,7 @@ A binary semaphore created with `xSemaphoreCreateBinary()` starts in the **empty
 <InArticleAd />
 
 
-A counting semaphore extends the binary concept by maintaining a count that can be greater than one. Each `Give` increments the count (up to a maximum), and each `Take` decrements it (blocking if the count is zero).
+A counting semaphore is a pile of tokens in place of one token. Each `Give` adds one to the count (up to a maximum), and each `Take` removes one (and blocks if the count is zero).
 
 ### API Overview
 
@@ -192,7 +192,7 @@ xSemaphoreTake(xCountSem, portMAX_DELAY);  /* count goes from 2 to 1 */
 
 ### Practical Use: Buffer Pool Management
 
-Suppose you have a pool of five DMA buffers for I2C transfers. A counting semaphore tracks how many buffers are free:
+Suppose you have a pool of five memory buffers for I2C transfers. A counting semaphore holds the number of free buffers:
 
 ```c
 #define BUFFER_POOL_SIZE 5
@@ -213,24 +213,31 @@ void vInitBufferPool(void)
 uint8_t *pucAllocateBuffer(TickType_t xTimeout)
 {
     /* Block until a buffer is available */
+    uint8_t *pucResult = NULL;
+
     if (xSemaphoreTake(xBufferCountSem, xTimeout) == pdTRUE)
     {
+        /* The in-use table is shared by all tasks, so search it
+         * inside a short critical section. */
+        taskENTER_CRITICAL();
         for (int i = 0; i < BUFFER_POOL_SIZE; i++)
         {
             if (ucBufferInUse[i] == 0)
             {
                 ucBufferInUse[i] = 1;
-                return ucBufferPool[i];
+                pucResult = ucBufferPool[i];
+                break;
             }
         }
+        taskEXIT_CRITICAL();
     }
-    return NULL;
+    return pucResult;
 }
 
 void vReleaseBuffer(uint8_t *pucBuffer)
 {
     int index = (pucBuffer - &ucBufferPool[0][0]) / 64;
-    ucBufferInUse[index] = 0;
+    ucBufferInUse[index] = 0;   /* single byte write, then signal */
     xSemaphoreGive(xBufferCountSem);
 }
 ```
@@ -242,7 +249,7 @@ When a task calls `pucAllocateBuffer`, the counting semaphore blocks it if all f
 <InArticleAd />
 
 
-A mutex (mutual exclusion) looks like a binary semaphore but adds one critical property: **ownership**. Only the task that took the mutex can give it back. This ownership tracking enables priority inheritance, which prevents a class of bugs that binary semaphores cannot.
+A mutex (from "mutual exclusion") looks like a binary semaphore with one added property: **ownership**. It is like the single key of a room: the task that took the key is the only one that can return it. Because the kernel knows which task holds the mutex, it can apply priority inheritance, which prevents a fault that a binary semaphore cannot prevent.
 
 ### API Overview
 
@@ -270,7 +277,7 @@ xSemaphoreGive(xMutex);
 | Use case | Signaling, ISR-to-task | Protecting shared resources |
 | Can be used from ISR | Yes (FromISR variants) | No (ownership requires task context) |
 
-The key rule: **use semaphores for signaling, use mutexes for resource protection.** If you protect an I2C bus with a binary semaphore instead of a mutex, you lose priority inheritance. That means priority inversion can freeze your highest-priority task for an unbounded amount of time.
+The rule: **use semaphores for signaling, use mutexes for resource protection.** If you protect an I2C bus with a binary semaphore, you lose priority inheritance. Then priority inversion can hold your highest-priority task for a time that has no fixed limit.
 
 :::note[Mutex Creation Memory]
 `xSemaphoreCreateMutex()` allocates the mutex control block from the FreeRTOS heap. If you want static allocation (no heap), use `xSemaphoreCreateMutexStatic()` and provide your own `StaticSemaphore_t` buffer.
@@ -281,7 +288,7 @@ The key rule: **use semaphores for signaling, use mutexes for resource protectio
 <InArticleAd />
 
 
-On July 4, 1997, the Mars Pathfinder rover landed successfully but began experiencing repeated system resets. The root cause was priority inversion: a classic real-time systems bug that this section will make concrete.
+On July 4, 1997, the Mars Pathfinder spacecraft landed safely and then began to reset its computer again and again. The cause was priority inversion: a high-priority task was kept waiting by a task of lower priority.
 
 ### The Setup
 
@@ -298,22 +305,22 @@ All three share one I2C bus protected by a mutex.
 ### The Inversion Sequence
 
 <Steps>
-1. **vPressureTask (low priority) acquires the I2C mutex** and begins a pressure reading. This takes several milliseconds because the BME280 requires a conversion command, a wait, and a multi-byte read.
+1. **vPressureTask (low priority) takes the lock on the I2C bus** and begins a pressure reading, which needs some milliseconds.
 
-2. **vTempTask (high priority) wakes up** because 500 ms have elapsed. It tries to acquire the I2C mutex but cannot, since vPressureTask holds it. vTempTask blocks.
+2. **vTempTask (high priority) wakes up** because 500 ms have passed. It tries to take the lock but cannot, because vPressureTask holds it. vTempTask blocks.
 
-3. **vHumidityTask (medium priority) wakes up.** It does not need the I2C mutex yet (perhaps it is doing calculations). Because it has higher priority than vPressureTask, it preempts the low-priority task.
+3. **vHumidityTask (medium priority) wakes up.** It does not need the lock yet: it is doing calculations. Its priority is higher than that of vPressureTask, so it preempts the low-priority task.
 
-4. **vPressureTask cannot run.** It still holds the mutex, but vHumidityTask is consuming all the CPU time. vTempTask, the highest-priority task, remains blocked because the mutex is still held.
+4. **vPressureTask cannot run.** It still holds the lock, but vHumidityTask is using all the CPU time. vTempTask, the highest-priority task, stays blocked because the lock is still held.
 
-5. **The high-priority task waits behind the medium-priority task.** This is priority inversion. The effective priority ordering has been reversed. If vHumidityTask runs for a long time, vTempTask misses its 500 ms deadline.
+5. **The high-priority task waits behind the medium-priority task.** This is priority inversion: the order of the priorities has been reversed. If vHumidityTask runs for a long time, vTempTask misses its 500 ms deadline.
 </Steps>
 
-On the Mars Pathfinder, this scenario caused a watchdog timer to fire, resetting the computer and losing scientific data.
+On the Mars Pathfinder, this sequence made a watchdog timer (a timer that resets the computer when the software stops answering) reset the computer, and scientific data was lost.
 
 ### Priority Inheritance: The Fix
 
-FreeRTOS mutexes implement priority inheritance automatically. When a high-priority task blocks on a mutex held by a low-priority task, the scheduler **temporarily raises** the holder's priority to match the blocked task. Here is the corrected sequence:
+FreeRTOS mutexes apply priority inheritance without any code from you. When a high-priority task blocks on a mutex held by a low-priority task, the kernel **raises the priority of the holder for a short time** to that of the blocked task. The sequence becomes:
 
 <Steps>
 1. **vPressureTask (priority 1) acquires the mutex** and starts reading.
@@ -327,14 +334,29 @@ FreeRTOS mutexes implement priority inheritance automatically. When a high-prior
 5. **vTempTask runs immediately** at priority 3, reads the temperature, and releases the mutex. Normal priority ordering is restored.
 </Steps>
 
-The total delay for vTempTask is limited to the remaining time vPressureTask needed to finish its I2C transaction. Without priority inheritance, the delay could be unbounded.
+The delay for vTempTask is now limited to the time vPressureTask still needed to finish its I2C read. Without priority inheritance, the delay grows with the work of the medium-priority task and has no fixed limit. The two timelines show the same work in both cases:
+
+```text
+  Without priority inheritance
+  High   │ ░░░░▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒██░░
+  Medium │ ░░░░░░██████████████░░░░░░░░
+  Low    │ ██████░░░░░░░░░░░░░░████░░░░
+           └─ Low holds the lock ─┘
+
+  With priority inheritance
+  High   │ ░░░░▒▒▒▒▒▒██░░░░░░░░░░░░░░░░
+  Medium │ ░░░░░░░░░░░░██████████████░░
+  Low    │ ██████████░░░░░░░░░░░░░░░░░░
+           └─ lock ─┘
+  █ running   ▒ waiting for the lock   ░ not running
+```
 
 ## Deadlock
 
 <InArticleAd />
 
 
-Deadlock occurs when two or more tasks are each waiting for a resource held by the other, creating a circular dependency that can never resolve.
+Deadlock occurs when two or more tasks each wait for a resource that another of them holds. It is like two people who each hold one of two keys and each wait for the other key: the circle of waiting never ends.
 
 ### The Sequence
 
@@ -354,13 +376,13 @@ Two tasks acquire them in opposite order:
 | t2 | Waiting for Task B... | Waiting for Task A... |
 | t3 | **Deadlocked forever** | **Deadlocked forever** |
 
-Neither task can proceed. No amount of waiting will resolve this. The system appears frozen: serial output stops, sensors stop updating, and the watchdog (if configured) eventually resets the board.
+Neither task can continue, however long it waits. The system looks frozen: serial output stops, sensor values stop changing, and the watchdog (if one is set up) resets the board.
 
 ### Prevention Strategies
 
-**1. Consistent lock ordering.** If every task always acquires xI2CMutex before xDisplayMutex, the circular dependency cannot form. This is the simplest and most reliable prevention method.
+**1. Consistent lock ordering.** If every task always takes xI2CMutex before xDisplayMutex, the circle cannot form. This is the simplest and most reliable method.
 
-**2. Use timeouts instead of portMAX_DELAY.** If a task cannot acquire a mutex within a reasonable time, it releases any mutexes it already holds and retries:
+**2. Use timeouts instead of portMAX_DELAY.** If a task cannot take a mutex within a reasonable time, it releases the mutexes it already holds and tries again later:
 
 ```c
 if (xSemaphoreTake(xI2CMutex, pdMS_TO_TICKS(200)) == pdTRUE)
@@ -379,16 +401,16 @@ if (xSemaphoreTake(xI2CMutex, pdMS_TO_TICKS(200)) == pdTRUE)
 }
 ```
 
-**3. Minimize lock scope.** Hold the mutex for the shortest possible time. Read the sensor data under the mutex, but do processing and formatting after releasing it. The less time you hold a lock, the smaller the window for contention.
+**3. Hold a lock for the shortest time.** Read the sensor data while you hold the mutex, and do the calculation and formatting after you release it. A lock that is held for less time blocks other tasks less often.
 
-**4. Use a single mutex when possible.** If both resources are always used together, protect them with one mutex instead of two. No second lock means no circular dependency.
+**4. Use a single mutex when possible.** If both resources are always used together, protect them with one mutex. With no second lock, no circle can form.
 
 ## Circuit Connections
 
 <InArticleAd />
 
 
-Both the BME280 and the second I2C sensor share the same I2C bus (I2C1 on STM32, Wire on ESP32). The bus requires pull-up resistors on SDA and SCL. Most breakout boards include these on-board, but if you are using bare modules, add 4.7k resistors from each line to 3.3V.
+The BME280 and the optional second I2C sensor share one I2C bus (I2C1 on STM32, I2C port 0 on ESP32). The bus needs pull-up resistors on SDA and SCL. Most breakout boards have them. If you use bare modules, add a 4.7k resistor from each line to 3.3V.
 
 <Tabs>
 <TabItem label="STM32 Blue Pill">
@@ -424,7 +446,7 @@ The ESP32's default I2C pins are GPIO 21 (SDA) and GPIO 22 (SCL). Serial output 
 <InArticleAd />
 
 
-This program creates three tasks at different priorities, all sharing one I2C bus through a mutex. A `DEMO_MODE` constant selects between normal operation, forced priority inversion, and forced deadlock.
+This program creates three tasks at different priorities, all sharing one I2C bus through a mutex. A `DEMO_MODE` constant selects between normal operation, forced priority inversion, forced deadlock, and the inversion scenario repeated with a mutex. The raw-to-unit scalings in the listing are simple placeholders that keep the focus on locking, so the printed values are not calibrated readings; real values need the BME280 calibration data and the compensation formulas from its datasheet.
 
 <Tabs>
 <TabItem label="STM32 (FreeRTOS)">
@@ -446,8 +468,12 @@ This program creates three tasks at different priorities, all sharing one I2C bu
  *   0 = Normal operation (mutex with priority inheritance)
  *   1 = Priority inversion demo (binary semaphore, no inheritance)
  *   2 = Deadlock demo (two mutexes, wrong order)
+ *   3 = Same scenario as mode 1, but with a mutex (inheritance fixes it)
  */
 #define DEMO_MODE 0
+
+/* Modes 1 and 3 run the same timed scenario; only the lock type differs */
+#define INVERSION_SCENARIO (DEMO_MODE == 1 || DEMO_MODE == 3)
 
 /* BME280 register addresses */
 #define BME280_ADDR         0x76
@@ -523,6 +549,12 @@ static void vTempTask(void *pvParameters)
     xLock = xI2CMutex;
 #endif
 
+#if INVERSION_SCENARIO
+    /* Arrive 20 ms after the pressure task has taken the lock */
+    vTaskDelay(pdMS_TO_TICKS(20));
+    xLastWake = xTaskGetTickCount();
+#endif
+
     for (;;)
     {
         printf("[TEMP  ] Waiting for I2C mutex (tick %lu)\r\n",
@@ -589,8 +621,29 @@ static void vHumidityTask(void *pvParameters)
     xLock = xI2CMutex;
 #endif
 
+#if INVERSION_SCENARIO
+    /* Arrive 30 ms after the pressure task has taken the lock */
+    vTaskDelay(pdMS_TO_TICKS(30));
+    xLastWake = xTaskGetTickCount();
+#endif
+
     for (;;)
     {
+#if INVERSION_SCENARIO
+        /* Heavy computation that does NOT need the I2C bus. Without
+         * priority inheritance, this medium-priority work preempts the
+         * low-priority task that holds the lock, so the high-priority
+         * task stays blocked until the computation ends.
+         */
+        printf("[HUMID ] Starting heavy computation (tick %lu)\r\n",
+               (unsigned long)xTaskGetTickCount());
+        volatile uint32_t count = 0;
+        for (uint32_t i = 0; i < 2000000; i++)
+            count += i;
+        printf("[HUMID ] Computation done (tick %lu)\r\n",
+               (unsigned long)xTaskGetTickCount());
+#endif
+
         printf("[HUMID ] Waiting for I2C mutex (tick %lu)\r\n",
                (unsigned long)xTaskGetTickCount());
 
@@ -624,20 +677,6 @@ static void vHumidityTask(void *pvParameters)
             BME280_ReadRaw(BME280_REG_HUM, buf, 2);
             int32_t raw = ((int32_t)buf[0] << 8) | (int32_t)buf[1];
             fHumidity = (float)raw / 1024.0f;
-
-#if DEMO_MODE == 1
-            /* Simulate heavy computation to trigger priority inversion.
-             * While this medium-priority task runs, the low-priority task
-             * holding the semaphore cannot finish, and the high-priority
-             * task stays blocked.
-             */
-            printf("[HUMID ] Starting heavy computation...\r\n");
-            volatile uint32_t count = 0;
-            for (uint32_t i = 0; i < 2000000; i++)
-                count += i;
-            printf("[HUMID ] Computation done (tick %lu)\r\n",
-                   (unsigned long)xTaskGetTickCount());
-#endif
 
             printf("[HUMID ] %.1f %%, releasing mutex (tick %lu)\r\n",
                    fHumidity, (unsigned long)xTaskGetTickCount());
@@ -680,21 +719,17 @@ static void vPressureTask(void *pvParameters)
                           ((int32_t)buf[2] >> 4);
             fPressure = (float)raw / 25600.0f;
 
-#if DEMO_MODE == 1
-            /* Hold the lock for a long time to create the
-             * inversion window. With a real mutex, priority
-             * inheritance would boost this task. With a binary
-             * semaphore, the medium-priority task can preempt
-             * and block the high-priority task indirectly.
+#if INVERSION_SCENARIO
+            /* Hold the lock while doing about 50 ms of CPU work to
+             * create the inversion window. A busy loop is used on
+             * purpose: the task stays Ready, so the medium-priority
+             * task can preempt it. With a mutex, priority inheritance
+             * boosts this task and it finishes first. With a binary
+             * semaphore it does not.
+             * 370000 loops is about 50 ms at 72 MHz; tune for your build.
              */
             printf("[PRESS ] Holding lock during slow read...\r\n");
-            HAL_Delay(50);  /* Simulate slow I2C transaction.
-                             * NOTE: HAL_Delay uses SysTick polling.
-                             * If SysTick is owned by FreeRTOS, this
-                             * will hang. Acceptable here only because
-                             * this DEMO_MODE path deliberately shows
-                             * the priority inversion bug. Production
-                             * code should use vTaskDelay() instead. */
+            for (volatile uint32_t i = 0; i < 370000; i++) { }
 #endif
 
             printf("[PRESS ] %.1f hPa, releasing mutex (tick %lu)\r\n",
@@ -827,6 +862,10 @@ int main(void)
     xDisplayMutex = xSemaphoreCreateMutex();
     configASSERT(xI2CMutex != NULL);
     configASSERT(xDisplayMutex != NULL);
+#elif DEMO_MODE == 3
+    printf("Mode: Inversion scenario with a mutex (priority inheritance)\r\n\r\n");
+    xI2CMutex = xSemaphoreCreateMutex();
+    configASSERT(xI2CMutex != NULL);
 #endif
 
     xTaskCreate(vTempTask,     "Temp",     256, NULL, 3, &xTempTaskHandle);
@@ -859,8 +898,12 @@ int main(void)
 
 static const char *TAG = "I2C_COORD";
 
-/* Demo mode: 0=normal, 1=priority inversion, 2=deadlock */
+/* Demo mode: 0=normal, 1=priority inversion, 2=deadlock,
+ * 3=same scenario as mode 1 but with a mutex */
 #define DEMO_MODE 0
+
+/* Modes 1 and 3 run the same timed scenario; only the lock type differs */
+#define INVERSION_SCENARIO (DEMO_MODE == 1 || DEMO_MODE == 3)
 
 #define BME280_ADDR         0x76
 #define BME280_REG_TEMP     0xFA
@@ -941,6 +984,12 @@ static void vTempTask(void *pvParameters)
     xLock = xI2CMutex;
 #endif
 
+#if INVERSION_SCENARIO
+    /* Arrive 20 ms after the pressure task has taken the lock */
+    vTaskDelay(pdMS_TO_TICKS(20));
+    xLastWake = xTaskGetTickCount();
+#endif
+
     for (;;)
     {
         ESP_LOGI(TAG, "[TEMP  ] Waiting for I2C mutex (tick %lu)",
@@ -1001,8 +1050,26 @@ static void vHumidityTask(void *pvParameters)
     xLock = xI2CMutex;
 #endif
 
+#if INVERSION_SCENARIO
+    /* Arrive 30 ms after the pressure task has taken the lock */
+    vTaskDelay(pdMS_TO_TICKS(30));
+    xLastWake = xTaskGetTickCount();
+#endif
+
     for (;;)
     {
+#if INVERSION_SCENARIO
+        /* Heavy computation that does NOT need the I2C bus.
+         * Increase the count until it runs for about 250 ms. */
+        ESP_LOGI(TAG, "[HUMID ] Starting heavy computation (tick %lu)",
+                 (unsigned long)xTaskGetTickCount());
+        volatile uint32_t count = 0;
+        for (uint32_t i = 0; i < 2000000; i++)
+            count += i;
+        ESP_LOGI(TAG, "[HUMID ] Computation done (tick %lu)",
+                 (unsigned long)xTaskGetTickCount());
+#endif
+
         ESP_LOGI(TAG, "[HUMID ] Waiting for I2C mutex (tick %lu)",
                  (unsigned long)xTaskGetTickCount());
 
@@ -1033,15 +1100,6 @@ static void vHumidityTask(void *pvParameters)
             bme280_read_raw(BME280_REG_HUM, buf, 2);
             int32_t raw = ((int32_t)buf[0] << 8) | (int32_t)buf[1];
             fHumidity = (float)raw / 1024.0f;
-
-#if DEMO_MODE == 1
-            ESP_LOGI(TAG, "[HUMID ] Starting heavy computation...");
-            volatile uint32_t count = 0;
-            for (uint32_t i = 0; i < 2000000; i++)
-                count += i;
-            ESP_LOGI(TAG, "[HUMID ] Computation done (tick %lu)",
-                     (unsigned long)xTaskGetTickCount());
-#endif
 
             ESP_LOGI(TAG, "[HUMID ] %.1f %%, releasing (tick %lu)",
                      fHumidity, (unsigned long)xTaskGetTickCount());
@@ -1082,9 +1140,11 @@ static void vPressureTask(void *pvParameters)
                           ((int32_t)buf[2] >> 4);
             fPressure = (float)raw / 25600.0f;
 
-#if DEMO_MODE == 1
+#if INVERSION_SCENARIO
+            /* Busy work while holding the lock (the task stays Ready).
+             * Increase the count until it runs for about 50 ms. */
             ESP_LOGI(TAG, "[PRESS ] Holding lock during slow read...");
-            vTaskDelay(pdMS_TO_TICKS(50));
+            for (volatile uint32_t i = 0; i < 370000; i++) { }
 #endif
 
             ESP_LOGI(TAG, "[PRESS ] %.1f hPa, releasing (tick %lu)",
@@ -1121,11 +1181,18 @@ void app_main(void)
     xDisplayMutex = xSemaphoreCreateMutex();
     configASSERT(xI2CMutex != NULL);
     configASSERT(xDisplayMutex != NULL);
+#elif DEMO_MODE == 3
+    ESP_LOGI(TAG, "Mode: Inversion scenario with a mutex");
+    xI2CMutex = xSemaphoreCreateMutex();
+    configASSERT(xI2CMutex != NULL);
 #endif
 
-    xTaskCreate(vTempTask,     "Temp",     4096, NULL, 3, NULL);
-    xTaskCreate(vHumidityTask, "Humidity", 4096, NULL, 2, NULL);
-    xTaskCreate(vPressureTask, "Pressure", 4096, NULL, 1, NULL);
+    /* All three tasks are pinned to one core. On two cores the medium
+     * task would simply run on the other core and never preempt the
+     * lock holder, so the inversion would not appear. */
+    xTaskCreatePinnedToCore(vTempTask,     "Temp",     4096, NULL, 3, NULL, 0);
+    xTaskCreatePinnedToCore(vHumidityTask, "Humidity", 4096, NULL, 2, NULL, 0);
+    xTaskCreatePinnedToCore(vPressureTask, "Pressure", 4096, NULL, 1, NULL, 0);
 }
 ```
 
@@ -1137,7 +1204,11 @@ void app_main(void)
 <InArticleAd />
 
 
-To see priority inversion in action, set `DEMO_MODE` to 1, compile, and flash. This mode replaces the mutex with a binary semaphore, removing priority inheritance. The pressure task (low priority) deliberately holds the semaphore for 50 ms to simulate a slow I2C transaction, and the humidity task (medium priority) runs a long computation loop after its read.
+To see priority inversion, set `DEMO_MODE` to 1, compile, and flash. This mode replaces the mutex with a binary semaphore, so there is no priority inheritance. Three things happen in order:
+
+- The pressure task (low priority) takes the lock first and then needs about 50 ms of CPU time before it can release it.
+- The temperature task (high priority) asks for the lock 20 ms after the start.
+- The humidity task (medium priority) starts a long computation, which does not need the bus, 30 ms after the start.
 
 ### What Happens Without Priority Inheritance
 
@@ -1148,35 +1219,38 @@ Open a serial terminal at 115200 baud. You will see output like this:
 Mode: Priority Inversion Demo (binary semaphore, no inheritance)
 
 [PRESS ] Waiting for I2C mutex (tick 0)
-[PRESS ] Acquired I2C mutex (tick 0)
+[PRESS ] Acquired I2C mutex (tick 4)
 [PRESS ] Holding lock during slow read...
-[TEMP  ] Waiting for I2C mutex (tick 500)
-[HUMID ] Waiting for I2C mutex (tick 1000)
-[HUMID ] Acquired I2C mutex (tick 1050)
-[HUMID ] Starting heavy computation...
-[HUMID ] Computation done (tick 1320)
-[HUMID ] 48.2 %, releasing mutex (tick 1320)
-[TEMP  ] Acquired I2C mutex (tick 1320)
-[TEMP  ] 24.3 C, releasing mutex (tick 1322)
+[TEMP  ] Waiting for I2C mutex (tick 20)
+[HUMID ] Starting heavy computation (tick 30)
+[HUMID ] Computation done (tick 284)
+[HUMID ] Waiting for I2C mutex (tick 288)
+[PRESS ] 16.3 hPa, releasing mutex (tick 328)
+[TEMP  ] Acquired I2C mutex (tick 332)
+[TEMP  ] 101.5 C, releasing mutex (tick 337)
+[HUMID ] Acquired I2C mutex (tick 341)
 ```
 
-Notice the timeline: the temperature task (priority 3) waited from tick 500 to tick 1320, a delay of 820 ms. It should have been the first to run after the pressure task released the lock. Instead, the humidity task's computation blocked the pressure task from finishing, and the temperature task had to wait for both.
+Read the tick values (one tick is 1 ms). The temperature task (priority 3) waited from tick 20 to tick 332, about 310 ms, for a lock that was needed for only about 50 ms of work. The pressure task could not finish, because the computation of the humidity task, which never uses the I2C bus, kept the CPU. The highest-priority task was in effect waiting for a medium-priority task.
+
+Your tick values will differ by some milliseconds: each printed line takes about 4 ms at 115200 baud, and the two loop counts depend on the compiler settings.
 
 ### What Happens With Priority Inheritance
 
-Set `DEMO_MODE` back to 0 (the mutex version). The same scenario now produces:
+Set `DEMO_MODE` to 3. This runs the same scenario, but the lock is now a mutex. It produces:
 
 ```
-[PRESS ] Acquired I2C mutex (tick 0)
-[TEMP  ] Waiting for I2C mutex (tick 500)
-[PRESS ] 1013.2 hPa, releasing mutex (tick 505)
-[TEMP  ] Acquired I2C mutex (tick 505)
-[TEMP  ] 24.3 C, releasing mutex (tick 507)
-[HUMID ] Waiting for I2C mutex (tick 1000)
-[HUMID ] Acquired I2C mutex (tick 1000)
+[PRESS ] Waiting for I2C mutex (tick 0)
+[PRESS ] Acquired I2C mutex (tick 4)
+[PRESS ] Holding lock during slow read...
+[TEMP  ] Waiting for I2C mutex (tick 20)
+[PRESS ] 16.3 hPa, releasing mutex (tick 66)
+[TEMP  ] Acquired I2C mutex (tick 70)
+[TEMP  ] 101.5 C, releasing mutex (tick 75)
+[HUMID ] Starting heavy computation (tick 79)
 ```
 
-The temperature task waited only 5 ms (the time the pressure task needed to finish its read). When the temperature task blocked on the mutex, the scheduler boosted the pressure task to priority 3, preventing the humidity task from preempting it. The total delay dropped from 820 ms to 5 ms.
+The temperature task waited about 50 ms: only the time the pressure task still needed to finish its work and print its result. When the temperature task blocked on the mutex, the kernel raised the pressure task to priority 3. The humidity task could not preempt it, and its computation started only after the temperature reading was done. The delay fell from about 310 ms to about 50 ms. More important, it no longer depends on how long the medium-priority task runs.
 
 ## Demonstrating Deadlock
 
@@ -1193,17 +1267,20 @@ Mode: Deadlock Demo (two mutexes, opposite acquisition order)
 
 [TEMP  ] Waiting for I2C mutex (tick 0)
 [TEMP  ] Acquired I2C mutex, now taking Display mutex...
-[HUMID ] Waiting for I2C mutex (tick 0)
+[HUMID ] Waiting for I2C mutex (tick 9)
 [HUMID ] Acquired Display mutex, now taking I2C mutex...
+[PRESS ] Waiting for I2C mutex (tick 18)
 [TEMP  ] TIMEOUT waiting for Display mutex! Possible deadlock.
+[TEMP  ] Waiting for I2C mutex (tick 5024)
+[TEMP  ] Acquired I2C mutex, now taking Display mutex...
 [HUMID ] TIMEOUT waiting for I2C mutex! Possible deadlock.
 ```
 
-Both tasks detect the deadlock through their 5-second timeouts and print a warning. Without the timeout (using `portMAX_DELAY` instead), both tasks would block forever, serial output would stop, and only a watchdog reset or power cycle would recover the system.
+Both tasks detect the deadlock through their 5-second timeouts and print a warning (the tick values are approximate). Each task then retries at once, the two collide again, and the same messages repeat every 5 seconds. Without the timeout (using `portMAX_DELAY` instead), both tasks would block forever, serial output would stop, and only a watchdog reset or power cycle would recover the system.
 
 ### The Fix: Consistent Lock Ordering
 
-The solution is straightforward. Both tasks must acquire mutexes in the same order, for example always I2C first, then display:
+Both tasks must take the mutexes in the same order, for example always I2C first, then display:
 
 ```c
 /* Task A */
@@ -1221,7 +1298,7 @@ xSemaphoreGive(xDisplayMutex);
 xSemaphoreGive(xI2CMutex);
 ```
 
-When both tasks follow the same ordering, the circular dependency cannot form. If Task A holds the I2C mutex and Task B wants it, Task B blocks on the I2C mutex. It never gets to the display mutex, so it cannot create the cycle.
+With one order for all tasks, the circle cannot form. If Task A holds the I2C mutex and Task B wants it, Task B blocks on the I2C mutex. It never reaches the display mutex, so it cannot hold something that Task A needs.
 
 ## Project Structure
 
@@ -1288,7 +1365,7 @@ Add a fourth task at the lowest priority that increments a counter every second 
 </Card>
 
 <Card title="Semaphore-Based Pipeline" icon="puzzle">
-Create a three-stage pipeline where binary semaphores signal between stages: a producer task reads the sensor and gives semaphore A, a filter task takes semaphore A and gives semaphore B, and a logger task takes semaphore B and prints the result. Compare the timing characteristics with the queue-based pipeline from the previous lesson.
+Create a three-stage pipeline where binary semaphores signal between stages: a producer task reads the sensor and gives semaphore A, a filter task takes semaphore A and gives semaphore B, and a logger task takes semaphore B and prints the result. Compare its timing with a pipeline built on queues, and note what is lost: a semaphore carries no data.
 </Card>
 </CardGrid>
 
@@ -1297,28 +1374,26 @@ Create a three-stage pipeline where binary semaphores signal between stages: a p
 <InArticleAd />
 
 
-<Card title="Lesson 4 Complete" icon="approve-check">
+<Card title="Semaphores signal, mutexes protect" icon="approve-check">
 
 **Synchronization primitives:**
-- Binary semaphores for task signaling and ISR-to-task notification
-- Counting semaphores for tracking pools of available resources
-- Mutexes for protecting shared resources with ownership tracking
-- The critical difference: semaphores signal, mutexes protect
+- A binary semaphore signals from one task, or from an ISR, to another task
+- A counting semaphore counts the free items in a pool
+- A mutex protects a shared resource, and only the task that took it can give it back
 
 **Priority inheritance:**
-- How priority inversion occurs when a medium-priority task preempts a low-priority mutex holder
-- The Mars Pathfinder as a real-world priority inversion failure
-- How FreeRTOS mutexes automatically boost the holder's priority to prevent inversion
-- Measured the timing difference: 820 ms delay without inheritance vs. 5 ms with it
+- Priority inversion occurs when a medium-priority task preempts a low-priority task that holds a lock a high-priority task needs
+- A FreeRTOS mutex raises the priority of the holder, so the medium-priority task cannot preempt it
+- Measured delay of the high-priority task: about 310 ms without inheritance, about 50 ms with it
 
 **Deadlock:**
-- The circular dependency pattern with two mutexes acquired in opposite order
-- Prevention through consistent lock ordering, timeouts, and minimized lock scope
-- How to detect deadlock through heartbeat monitoring and timeout messages
+- Two tasks that take two mutexes in opposite order can block each other for ever
+- Prevent it with one lock order for all tasks, timeouts, and locks held for a short time
+- Detect it with timeout messages and a heartbeat task
 </Card>
 
 :::tip[Next Lesson]
-In [Lesson 5: Software Timers and Interrupt Management](/education/rtos-programming/software-timers-interrupt-management), you will build a system that combines hardware interrupts with FreeRTOS software timers. You will learn deferred interrupt processing, timer callbacks, one-shot and auto-reload timers, and how to safely bridge the gap between ISR context and task context.
+Every task, queue and mutex you created so far took its memory from the FreeRTOS heap. [Memory management and safety](/education/rtos-programming/memory-management-safety) compares the five FreeRTOS heap schemes, creates tasks, queues and mutexes with static allocation, measures stack use with high-water marks, and builds a command processor on a fixed-block memory pool.
 :::
 
 <RtosProgrammingComments />

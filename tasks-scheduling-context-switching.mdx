@@ -25,12 +25,12 @@ import { Card, CardGrid, Badge, Steps, LinkButton, FileTree } from '@astrojs/sta
 
 import RtosProgrammingComments from '../../../../components/rtos-programming/RtosProgrammingComments.astro';
 
-A traffic light seems simple until you need it to handle a pedestrian pressing a crossing button while an emergency vehicle demands immediate green. Suddenly you need tasks that can preempt each other, priorities that determine who runs first, and a scheduler that switches context in microseconds. In this lesson you will build exactly that: a three-task traffic light controller on FreeRTOS where the light cycle, pedestrian request, and emergency override each run at different priorities, giving you a hands-on view of task states, preemption, and context switching. #FreeRTOS #TaskScheduling #ContextSwitch
+An emergency vehicle reaches a junction while the controller is in the middle of its normal light cycle. If the program is one long loop, the emergency button is read only when the loop reaches it, and the vehicle waits. A real-time operating system (RTOS) removes that wait. You split the work into tasks and give each a priority, and the scheduler (the part of the RTOS that chooses which task runs) stops a less urgent task the moment a more urgent one has work. In this lesson you build a traffic light controller with three FreeRTOS tasks (light cycle, pedestrian request, emergency override) and watch task states, preemption and context switching on real hardware. #FreeRTOS #TaskScheduling #ContextSwitch
 
 ## What We Are Building
 
 <Card title="Priority-Based Traffic Light Controller" icon="star">
-Three FreeRTOS tasks manage a set of traffic LEDs. The lowest-priority task runs the normal red, yellow, green cycle. A medium-priority task listens for a pedestrian button press and interrupts the cycle to allow crossing. The highest-priority task monitors an emergency button and forces all lights to flashing red. Each priority level demonstrates preemptive scheduling in action.
+Three FreeRTOS tasks manage a set of traffic LEDs. The lowest-priority task runs the normal red, yellow, green cycle. A medium-priority task waits for a pedestrian button press and interrupts the cycle to allow crossing. The highest-priority task waits for an emergency button and forces the lights to flashing red.
 </Card>
 
 **Project specifications:**
@@ -64,37 +64,34 @@ Three FreeRTOS tasks manage a set of traffic LEDs. The lowest-priority task runs
 <InArticleAd />
 
 
-Every FreeRTOS task exists in one of four states at any given moment. Understanding these states is essential for predicting how the scheduler will behave and for debugging tasks that seem stuck or unresponsive.
+At any moment a FreeRTOS task is in one of four states. When a task seems stuck or slow to respond, the first question is which state it is in.
 
 ### The Four States
 
-**Ready:** The task is able to run but is not currently executing because a higher-priority (or equal-priority) task holds the CPU. Ready tasks sit in a priority-ordered list, waiting for the scheduler to select them.
+**Ready:** The task is able to run but does not have the CPU, because a task of higher or equal priority has it. Ready tasks wait in a list, ordered by priority, for the scheduler to select them.
 
-**Running:** The task currently has the CPU. On a single-core MCU like the STM32F103, exactly one task is in the Running state at any time.
+**Running:** The task has the CPU. On a single-core microcontroller (MCU) like the STM32F103, exactly one task is Running at any time.
 
-**Blocked:** The task is waiting for an event. This could be a time delay (`vTaskDelay`), a queue receive, a semaphore take, or a task notification wait. Blocked tasks consume zero CPU cycles. They automatically move to the Ready state when the event they are waiting for occurs or their timeout expires.
+**Blocked:** The task is waiting for an event: the end of a time delay (`vTaskDelay`), data from another task, or a notification. A Blocked task uses no CPU time. It moves to Ready by itself when the event occurs or its timeout expires.
 
-**Suspended:** The task has been explicitly removed from scheduling by a call to `vTaskSuspend()`. It will not run, and no timeout will wake it. Only an explicit call to `vTaskResume()` (or `xTaskResumeFromISR()` from an interrupt) moves it back to Ready.
+**Suspended:** The task has been removed from scheduling by a call to `vTaskSuspend()`. It will not run, and no timeout will wake it. Only a call to `vTaskResume()` (or `xTaskResumeFromISR()` from an interrupt) moves it back to Ready.
 
 ```text
-  FreeRTOS Task State Machine
-  ────────────────────────────────────────
-              vTaskResume()
-       ┌─────────────────────┐
-       │                     ▼
-  ┌────────────┐       ┌───────────┐
-  │ SUSPENDED  │       │   READY   │◄──────────┐
-  └────────────┘       └─────┬─────┘           │
-       ▲                     │ scheduler        │
-       │ vTaskSuspend()      │ selects          │
-       │                     ▼                  │
-  ┌────────────┐       ┌───────────┐   preempted│
-  │  BLOCKED   │◄──────│  RUNNING  │───────────►│
-  │ (waiting   │ block │ (on CPU)  │
-  │  for event)│ API   └───────────┘
-  └────────────┘
-       │ event occurs
-       └──────────────────────►READY
+          scheduler selects
+  ┌─────────┐ ──────────► ┌─────────┐
+  │  READY  │             │ RUNNING │
+  └─────────┘ ◄────────── └────┬────┘
+     ▲   ▲     preempted       │
+     │   │                     │ blocking call
+     │   │  event or timeout   ▼
+     │   │                 ┌─────────┐
+     │   └──────────────── │ BLOCKED │
+     │                     └─────────┘
+     │                     ┌───────────┐
+     └──────────────────── │ SUSPENDED │
+        vTaskResume()      └───────────┘
+  vTaskSuspend() moves a task to SUSPENDED
+  from any of the other three states.
 ```
 
 ### State Transitions
@@ -118,7 +115,7 @@ A suspended task always transitions to Ready first, then the scheduler decides w
 <InArticleAd />
 
 
-FreeRTOS maintains an internal structure for each task called the Task Control Block (TCB). You do not access this structure directly in application code, but understanding its contents helps you reason about memory usage and debug task-related issues.
+To pause a task and continue it later, FreeRTOS must remember where the task was. It keeps that record in one structure per task, the Task Control Block (TCB). Your code does not touch the TCB, but its fields explain how much memory a task costs.
 
 Each TCB stores the following:
 
@@ -135,20 +132,18 @@ Each TCB stores the following:
 
 ### Why Stack Allocation Matters
 
-Every task gets its own stack, allocated either from the FreeRTOS heap (dynamic) or from a statically declared array. If a task's stack is too small, local variables and nested function calls will overflow into adjacent memory, corrupting other tasks or kernel data structures. There is no MMU on Cortex-M3 to catch this, so stack overflow often causes silent data corruption that manifests as seemingly random crashes.
-
-A 256-word (1024-byte) stack is a reasonable starting point for most simple tasks. Tasks that use `printf`, `snprintf`, or deep call chains may need 512 words or more. Always verify with the stack high water mark during development.
+Every task gets its own stack: the private memory where it keeps its local variables and the return addresses of the functions it has called. If the stack is too small, the task writes past its end into the memory of other tasks or of the kernel. The Cortex-M3 has no memory management unit (MMU), the hardware that would stop such a write, so a stack overflow corrupts data silently and the program crashes later at a place that looks random.
 
 ## Priority-Based Preemptive Scheduling
 
 <InArticleAd />
 
 
-FreeRTOS uses a priority-based preemptive scheduler by default. The rule is straightforward: the highest-priority task in the Ready state always gets the CPU. If a higher-priority task becomes Ready while a lower-priority task is Running, the scheduler immediately preempts the lower-priority task and gives the CPU to the higher-priority one.
+FreeRTOS uses a priority-based preemptive scheduler by default. The rule: the highest-priority task in the Ready state always gets the CPU. If a higher-priority task becomes Ready while a lower-priority task is Running, the scheduler preempts the lower-priority task. To preempt is to stop a task at once, without its agreement, and give the CPU to another task.
 
-This preemption happens at any point in the lower-priority task's code. The lower-priority task does not need to yield or reach a blocking call. The scheduler interrupts it, saves its context, and switches to the new task.
+Preemption can happen at any point in the lower-priority task's code. That task does not need to reach a blocking call. The scheduler stops it, saves its context (the contents of the CPU registers, the processor's small working memory), and switches to the new task.
 
-The idle task is a special task created automatically by FreeRTOS at priority 0 (the lowest possible priority). It runs whenever no other task is Ready. The idle task handles cleanup of deleted tasks and can optionally enter low-power sleep via the idle hook.
+The idle task is created by FreeRTOS itself at priority 0, the lowest priority. It runs whenever no other task is Ready. It frees the memory of deleted tasks and can put the processor into low-power sleep through the idle hook.
 
 ```c
 /* FreeRTOSConfig.h: enable preemption */
@@ -172,12 +167,27 @@ With the traffic light controller, this means:
 - The pedestrian task (priority 2) will preempt the light cycle task (priority 1)
 - The light cycle task (priority 1) runs only when both higher-priority tasks are blocked
 
+Priority decides only between tasks that are Ready. A high-priority task that is Blocked in a delay uses no CPU time, so it delays nobody. It delays lower-priority tasks only while it keeps the CPU, for example in a long calculation:
+
+```text
+  High task Blocked in a delay
+  High (3) │ ▓░░░░░░░░░░░░░░░░░░░▓░░░
+  Low  (1) │ ░░░░░░▓▓▓░░░░░░░░░░░░░░░
+                   ▲ Low is Ready and runs at once
+
+  High task busy in a long calculation
+  High (3) │ ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓░░░░░░░░
+  Low  (1) │ ░░░░░░░░░░░░░░░░▓▓▓░░░░░
+                   ▲ Ready   ▲ runs only now
+             ▓ = Running   ░ = not running
+```
+
 ## Time Slicing
 
 <InArticleAd />
 
 
-When two or more tasks share the same priority and are both in the Ready state, FreeRTOS uses time slicing to share the CPU between them. Each task runs for one tick period (typically 1 ms), then the scheduler rotates to the next equal-priority Ready task in round-robin fashion.
+Priority cannot choose between two Ready tasks of the same priority. FreeRTOS then uses time slicing: each task runs for one tick (the period of the scheduler's timer interrupt, typically 1 ms), then the scheduler gives the CPU to the next Ready task of that priority, in turn.
 
 Time slicing is controlled by a configuration macro:
 
@@ -197,30 +207,30 @@ Time slicing is controlled by a configuration macro:
   alternates every tick (1 ms slice).
 ```
 
-When enabled, the tick interrupt (SysTick on Cortex-M) checks at every tick whether another task of the same priority is Ready. If so, a context switch occurs. If disabled, a running task will continue until it blocks or is preempted by a higher-priority task, even if equal-priority tasks are Ready.
+When enabled, the tick interrupt (SysTick on Cortex-M) checks at every tick whether another task of the same priority is Ready. If so, a context switch occurs. If disabled, a running task continues until it blocks or is preempted by a higher-priority task, even if equal-priority tasks are Ready.
 
-In our traffic light project, all three tasks have different priorities, so time slicing does not come into play. However, if you added a second priority-1 task (say, a status logging task), it would share time with the light cycle task in 1 ms slices.
+In the traffic light project the light cycle task and the button poll task share priority 1, but you will not see time slicing: each is Blocked almost all the time, and time slicing acts only while both are Ready together.
 
 ## Context Switch Mechanics
 
 <InArticleAd />
 
 
-A context switch is the process of saving one task's CPU state and restoring another's. On ARM Cortex-M processors, the mechanism works as follows:
+A context switch saves the CPU registers of one task and restores those of another, so that each task continues exactly where it stopped. On ARM Cortex-M processors it works as follows:
 
 <Steps>
 1. A trigger event occurs: a tick interrupt (SysTick) fires, or a task calls a blocking API, or a higher-priority task becomes Ready.
 
-2. The running code sets the PendSV (Pendable Service Call) exception to pending. PendSV runs at the lowest exception priority, ensuring it does not interrupt other ISRs.
+2. The running code sets the PendSV (Pendable Service Call) exception to pending. An exception is the processor's way to leave normal code and run a handler. PendSV has the lowest exception priority, so it never interrupts an interrupt service routine (ISR).
 
-3. When PendSV executes, it saves the current task's registers (R4 through R11, plus the link register) onto the current task's stack. The hardware has already saved R0 through R3, R12, LR, PC, and xPSR as part of the exception entry sequence.
+3. When PendSV executes, it saves the current task's registers (R4 through R11) onto the current task's stack. The hardware has already saved R0 through R3, R12, LR, PC, and xPSR as part of the exception entry sequence.
 
 4. The scheduler selects the next task to run by examining the Ready lists from highest priority to lowest.
 
 5. PendSV loads the new task's saved registers from its stack, updates the stack pointer, and returns from exception. The hardware restores the remaining registers automatically.
 </Steps>
 
-The entire process takes approximately 5 to 15 microseconds on the STM32F103 at 72 MHz. This overhead is negligible for most applications, but it becomes relevant if you are switching thousands of times per second or have very tight timing requirements.
+The whole switch takes about 5 to 15 microseconds on the STM32F103 at 72 MHz. Most applications can ignore this cost. It matters if you switch thousands of times per second or have very tight timing requirements.
 
 ```
 SysTick fires (every 1 ms)
@@ -356,7 +366,7 @@ Avoid GPIO 6 through 11 (connected to SPI flash) and GPIO 34 through 39 (input o
 <InArticleAd />
 
 
-The firmware creates three tasks at different priorities. Each task manages its own aspect of the traffic light behavior. Task notifications are used for button events because they are faster and use less RAM than semaphores (no separate handle needed).
+The firmware creates the three traffic tasks at different priorities, and a fourth task that reads the two buttons every 50 ms. When a button is pressed, the button task sends a task notification: a small signal that goes directly from one task to another and wakes it. A notification needs no extra kernel object, so it is the fastest way to wake a task and uses the least RAM.
 
 ### FreeRTOSConfig.h
 
@@ -374,6 +384,7 @@ The firmware creates three tasks at different priorities. Each task manages its 
 #define configMAX_PRIORITIES            5
 #define configMINIMAL_STACK_SIZE        128
 #define configTICK_RATE_HZ              1000
+#define configUSE_16_BIT_TICKS          0
 
 /* Memory */
 #define configTOTAL_HEAP_SIZE           8192
@@ -389,10 +400,15 @@ The firmware creates three tasks at different priorities. Each task manages its 
 #define configCHECK_FOR_STACK_OVERFLOW  2
 
 /* Cortex-M interrupt priorities */
-#define configKERNEL_INTERRUPT_PRIORITY         255
-#define configMAX_SYSCALL_INTERRUPT_PRIORITY    191
+#define configKERNEL_INTERRUPT_PRIORITY         255  /* 15 << 4, low bits ignored */
+#define configMAX_SYSCALL_INTERRUPT_PRIORITY    80   /* 5 << 4 */
 #define configLIBRARY_KERNEL_INTERRUPT_PRIORITY 15
 #define configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY 5
+
+/* API functions used by this project */
+#define INCLUDE_vTaskDelay                  1
+#define INCLUDE_vTaskSuspend                1
+#define INCLUDE_uxTaskGetStackHighWaterMark 1
 
 /* Map FreeRTOS handlers */
 #define vPortSVCHandler    SVC_Handler
@@ -427,6 +443,7 @@ static TaskHandle_t xPedestrianHandle  = NULL;
 static TaskHandle_t xEmergencyHandle   = NULL;
 
 /* ---------- Notification bits ---------- */
+/* Each task has its own notification value, so both can use bit 0 */
 #define NOTIFY_PED_REQUEST   (1UL << 0)
 #define NOTIFY_EMRG_REQUEST  (1UL << 0)
 
@@ -541,9 +558,13 @@ static void vPedestrianTask(void *pvParams) {
     uint32_t notification_value;
 
     for (;;) {
-        /* Wait for notification from button polling or ISR */
-        xTaskNotifyWait(0, NOTIFY_PED_REQUEST, &notification_value,
-                        portMAX_DELAY);
+        /* Wait for notification from button polling or ISR.
+           The call also returns (with pdFALSE) when the emergency task
+           suspends and then resumes this task, so check the result. */
+        if (xTaskNotifyWait(0, NOTIFY_PED_REQUEST, &notification_value,
+                            portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
 
         log_state("Pedestrian", "Button pressed, requesting walk signal");
 
@@ -767,8 +788,11 @@ static void vPedestrianTask(void *pvParams) {
     uint32_t notification_value;
 
     for (;;) {
-        xTaskNotifyWait(0, NOTIFY_PED_REQUEST, &notification_value,
-                        portMAX_DELAY);
+        /* Returns pdFALSE if this task was suspended and resumed while waiting */
+        if (xTaskNotifyWait(0, NOTIFY_PED_REQUEST, &notification_value,
+                            portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
 
         log_state("Pedestrian", "Button pressed, requesting walk signal");
         vTaskSuspend(xLightCycleHandle);
@@ -865,9 +889,9 @@ ESP32 stack sizes are specified in bytes (not words). The ESP-IDF default minimu
 <InArticleAd />
 
 
-To solidify your understanding, let us walk through exactly what happens when the emergency button is pressed during a green light phase.
+Follow what happens when the emergency button is pressed during a green light phase.
 
-**Initial state:** The light cycle task (priority 1) is Running, executing its green phase `vTaskDelay(3000)`. The pedestrian task (priority 2) and emergency task (priority 3) are both Blocked, waiting on `xTaskNotifyWait()`. The button poll task (priority 1) is Blocked on its 50 ms delay.
+**Initial state:** The light cycle task (priority 1) is Blocked in its green phase `vTaskDelay(3000)`. The pedestrian task (priority 2) and emergency task (priority 3) are both Blocked, waiting on `xTaskNotifyWait()`. The button poll task (priority 1) is Blocked on its 50 ms delay.
 
 <Steps>
 1. The button poll task wakes from its 50 ms delay. Since it shares priority 1 with the light cycle task (which is currently Blocked in `vTaskDelay`), the button poll task enters Running state and checks the GPIO pins.
@@ -882,7 +906,7 @@ To solidify your understanding, let us walk through exactly what happens when th
 
 6. After the flash sequence completes, the emergency task resumes the pedestrian and light cycle tasks. The emergency task then loops back to `xTaskNotifyWait()` and enters the Blocked state.
 
-7. The light cycle task, now Ready, becomes the highest-priority Ready task and resumes its normal sequence from wherever it left off in `vTaskDelay()`.
+7. The light cycle task, now Ready, becomes the highest-priority Ready task. Its interrupted `vTaskDelay()` returns at once (a suspended task does not keep its remaining delay), so it continues with the next phase of its normal sequence.
 </Steps>
 
 ```mermaid
@@ -893,7 +917,7 @@ sequenceDiagram
     participant LC as Light Cycle (P1)
     participant SCH as Scheduler
 
-    Note over LC: Green phase running
+    Note over LC: Green phase, blocked in delay
     LC->>LC: vTaskDelay(3000)
     BP->>BP: Wakes from 50ms delay
     BP->>BP: Reads GPIO, button pressed
@@ -906,14 +930,14 @@ sequenceDiagram
         EM->>EM: Set red LED
         EM->>EM: vTaskDelay(250)
     end
-    EM->>EM: Resume LightCycle
     EM->>EM: Resume Pedestrian
+    EM->>EM: Resume LightCycle
     EM->>EM: xTaskNotifyWait() (blocks)
     SCH-->>LC: Switch to LightCycle
     Note over LC: Resumes normal sequence
 ```
 
-The key insight is that the entire preemption chain happens automatically. You do not write any scheduling code. You simply assign priorities, and the FreeRTOS kernel handles the rest.
+You wrote no scheduling code for any of this. You assigned priorities, and the FreeRTOS kernel did every switch.
 
 ## Project Structure
 
@@ -1008,19 +1032,19 @@ When a device does several things at once, the sensor read must not wait its tur
 
 <CardGrid>
 <Card title="Experiment 1: Add a Status Logger Task" icon="pencil">
-Create a fourth task at priority 1 that prints the current light state to the serial port every 500 ms. Since it shares priority 1 with the light cycle task, observe how time slicing alternates between them. Check the serial output timestamps to confirm the 1 ms slice boundary.
+Create another task at priority 1 that prints the current light state to the serial port every 500 ms. It shares priority 1 with the light cycle task, but the timestamps will show no time slicing, because both tasks are Blocked almost all the time. To see the 1 ms slices, make both tasks calculate for a few hundred milliseconds without blocking, so that both are Ready together.
 </Card>
 
 <Card title="Experiment 2: Swap Priorities" icon="pencil">
-Change the emergency task to priority 1 and the light cycle task to priority 3. Press the emergency button and observe that nothing happens until the light cycle task enters a `vTaskDelay()` call. This demonstrates why priority assignment matters: the emergency task can only run when no higher-priority task is Ready.
+Change the emergency task to priority 1 and the light cycle task to priority 3, then press the emergency button. With the code as written the override still starts almost at once: the light cycle task is Blocked in `vTaskDelay()` nearly all the time, and a Blocked task delays nobody. So this code cannot show the cost of a wrong priority. To see it, the priority 3 task must keep the CPU: replace one of its delays with a calculation of about 2 seconds that never blocks, and hold the button during it. Nothing happens until the calculation ends, because neither the button poll task nor the emergency task can get the CPU.
 </Card>
 
 <Card title="Experiment 3: Disable Preemption" icon="pencil">
-Set `configUSE_PREEMPTION` to 0 in `FreeRTOSConfig.h` and rebuild. Now the scheduler only switches tasks when the running task explicitly blocks (calls `vTaskDelay`, `xTaskNotifyWait`, etc.). Press the emergency button during a 3-second green delay. The emergency task will still respond because `vTaskDelay` is a blocking call, but try replacing it with a busy-wait loop and see what happens.
+Set `configUSE_PREEMPTION` to 0 in `FreeRTOSConfig.h` and rebuild. Now the scheduler switches tasks only when the running task blocks (calls `vTaskDelay`, `xTaskNotifyWait`, and so on). Press the emergency button during a 3-second green delay. The emergency task still responds, because `vTaskDelay` is a blocking call. Then replace that delay with a busy-wait loop (a loop that only counts) and press again: no other task runs until the loop ends.
 </Card>
 
 <Card title="Experiment 4: Monitor Stack Usage" icon="pencil">
-Add `uxTaskGetStackHighWaterMark(NULL)` calls inside each task and print the results. Reduce the light cycle task's stack from 256 words to 128 words, then to 64 words. Watch the high water mark shrink until the stack overflow hook fires. This gives you intuition for stack sizing on real projects.
+Add `uxTaskGetStackHighWaterMark(NULL)` calls inside each task and print the results. Reduce the light cycle task's stack from 256 words to 128 words, then to 64 words. Watch the high water mark shrink until the stack overflow hook fires.
 </Card>
 </CardGrid>
 

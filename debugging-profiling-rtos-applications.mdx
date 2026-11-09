@@ -25,7 +25,7 @@ import { Card, CardGrid, Badge, Steps, LinkButton, FileTree } from '@astrojs/sta
 
 import RtosProgrammingComments from '../../../../components/rtos-programming/RtosProgrammingComments.astro';
 
-RTOS bugs are uniquely frustrating because they depend on timing. A deadlock only triggers when two tasks acquire locks in a specific order. Priority inversion only surfaces under particular load conditions. A stack overflow might corrupt memory silently for hours before the system crashes. Printf debugging cannot capture these problems because adding print statements changes the timing and makes the bug disappear. In this lesson you will work through provided buggy firmware containing three planted defects and use professional tracing tools (Tracealyzer and SEGGER SystemView) to visualize exactly what each task is doing at microsecond resolution. #RTOSDebugging #Tracealyzer #SystemView
+The firmware runs for ten minutes and then stops answering. You add a print statement to find out why, and the fault does not come back. You remove the print, and it returns. Bugs in an RTOS application depend on which task runs at which moment, and the usual tools (a print, a breakpoint) change those moments. In this lesson you work on ready-made firmware with three planted bugs: a deadlock, a priority inversion and a stack overflow. You measure where the processor time goes with the statistics built into FreeRTOS, and you use a trace tool (SEGGER SystemView or Tracealyzer) that records what each task did, microsecond by microsecond, while the system runs at almost full speed. #RTOSDebugging #Tracealyzer #SystemView
 
 ## What We Are Building
 
@@ -59,9 +59,13 @@ Pre-written firmware with three deliberately planted bugs: (1) a deadlock caused
 <InArticleAd />
 
 
-Traditional embedded debugging relies on breakpoints and printf statements. Both approaches fail for RTOS problems. When you hit a breakpoint, the debugger pauses the entire processor, which means the scheduler stops, timer interrupts stop firing, and every task freezes simultaneously. A deadlock that depends on two tasks racing to acquire locks cannot be observed when both tasks are frozen. The bug only exists in the interaction between tasks, and the breakpoint destroys that interaction.
+A bug in a single loop is in one place: you stop there and look. An RTOS bug is in the order in which several tasks ran. The two usual tools, breakpoints and printf statements, both change that order.
 
-Printf debugging has a subtler problem. UART transmission takes real time. At 115200 baud, printing a 40-character status line takes about 3.5 ms. That is 3.5 ms during which the calling task holds the CPU (or blocks on UART), other tasks do not run, and the scheduler's timing is completely different from the original code. The classic name for this is a **Heisenberg bug**: observing it changes the system enough to make it disappear. You add a printf, the deadlock stops happening, you remove the printf, the deadlock comes back.
+A breakpoint pauses the whole processor. The scheduler stops, the timer interrupts stop, and every task freezes at the same moment. A bug that needs two tasks to reach the same point within a millisecond of each other cannot be watched while both are frozen.
+
+Printf is slower than it looks. The serial port sends 10 bits for each character, so at 115200 baud a 40-character line takes $40 \times 10 / 115200 \approx 3.5$ ms. With a 1 ms tick that is more than three tick periods in which the task holds the CPU or waits for the UART, and the other tasks run in a different order from the original code. A bug that disappears when you try to observe it is called a **heisenbug**: you add a printf and the fault stops, you remove it and the fault returns.
+
+The first bug of this lesson is of this kind. A mutex is a lock that one task at a time can hold. In a deadlock, two tasks each hold one lock and wait for the other's lock, so both wait forever. It only happens when the task switch falls between the two takes:
 
 ```text
   Deadlock: Two Mutexes, Opposite Order
@@ -78,14 +82,14 @@ Printf debugging has a subtler problem. UART transmission takes real time. At 11
   Fix: always acquire mutexes in the same order.
 ```
 
-What you need instead is **trace-based debugging**. Trace tools record timestamped events (task switches, mutex takes, queue operations) into a RAM buffer with minimal overhead, typically a few microseconds per event. After the bug occurs, you examine the trace to see exactly which task did what and when. The system ran at nearly full speed, so the timing relationships that cause the bug are preserved in the recording.
+What you need is **trace-based debugging**. It works like the flight recorder of an aircraft: nobody stops the flight to look, the recorder notes every event, and you read it afterwards. A trace tool writes each kernel event (a task switch, a mutex take, a queue operation) with its time into a buffer in RAM. One event costs a few microseconds. The system runs at almost full speed, so the timing that causes the bug is still there, and after the bug you read which task did what and when.
 
 ## FreeRTOS Runtime Statistics
 
 <InArticleAd />
 
 
-FreeRTOS includes built-in profiling that measures how much CPU time each task consumes. This requires three configuration macros and a dedicated hardware timer.
+Before you record a trace, ask a simpler question: where does the processor time go? A task that takes 90% of the CPU explains many late responses by itself. FreeRTOS can measure this. Each time it switches tasks, it reads a fast counter and adds the elapsed counts to the task that just ran. It needs three configuration macros and a hardware timer to serve as that counter.
 
 ### FreeRTOSConfig.h Settings
 
@@ -103,43 +107,50 @@ extern uint32_t ulGetRunTimeCounterValue(void);
 #define portGET_RUN_TIME_COUNTER_VALUE()          ulGetRunTimeCounterValue()
 ```
 
-```text
-  Tracealyzer / SystemView Timeline
-  ──────────────────────────────────────────
-  Time (ms)  0    5    10   15   20   25
-  Task A:    ▓▓▓──────▓▓▓──────▓▓▓─────
-  Task B:    ───▓▓▓▓──────▓▓▓▓──────▓▓▓
-  Task C:    ──────────▓─────────────────
-  ISR:       ─▲────▲────▲────▲────▲────▲
-              │    │    │    │    │    │
-              SysTick interrupts (1 kHz)
-
-  Trace captures every context switch, mutex
-  take/give, queue send/receive as timestamped
-  events in a RAM buffer.
-```
-
-The stats timer must tick faster than the RTOS tick (typically 1 kHz). A 10x to 100x factor gives good resolution. We will use TIM2 on the STM32 running at 100 kHz (10 us resolution).
+The stats timer must count faster than the RTOS tick (typically 1 kHz), or a task that runs for less than one tick is measured as zero. A factor of 10 to 100 gives good resolution. We use TIM2 on the STM32 at 100 kHz (one count every 10 us). TIM2 is a 16-bit timer on the STM32F103, so it returns to zero every 0.655 s. An overflow interrupt extends the count to 32 bits, which lasts about 11.9 hours.
 
 ### Hardware Timer Setup (STM32)
 
 ```c
-/* stats_timer.c - TIM2 configured as a free-running 100 kHz counter */
+/* stats_timer.c - TIM2 as a free-running 100 kHz counter, extended to 32 bits */
 
 #include "stm32f1xx.h"
 
-void vConfigureTimerForRunTimeStats(void) {
-    /* Enable TIM2 clock */
-    RCC->APB1ENR |= RCC_APB1ENR_TIM2EN;
+static volatile uint32_t ulStatsOverflows = 0;  /* counts 16-bit wraps */
 
-    /* 72 MHz / 720 = 100 kHz */
-    TIM2->PSC = 720 - 1;
-    TIM2->ARR = 0xFFFFFFFF;   /* 32-bit counter, max reload */
-    TIM2->CR1 = TIM_CR1_CEN;  /* Start counting */
+void vConfigureTimerForRunTimeStats(void) {
+    RCC->APB1ENR |= RCC_APB1ENR_TIM2EN;
+    TIM2->PSC  = 720 - 1;        /* 72 MHz / 720 = 100 kHz */
+    TIM2->ARR  = 0xFFFF;         /* TIM2 is a 16-bit timer on the STM32F103 */
+    TIM2->EGR  = TIM_EGR_UG;     /* Load the prescaler now */
+    TIM2->SR   = 0;
+    TIM2->DIER = TIM_DIER_UIE;   /* Interrupt on every wrap (0.655 s) */
+    NVIC_SetPriority(TIM2_IRQn, 6);
+    NVIC_EnableIRQ(TIM2_IRQn);
+    TIM2->CR1  = TIM_CR1_CEN;
 }
 
+void TIM2_IRQHandler(void) {
+    TIM2->SR = ~TIM_SR_UIF;
+    ulStatsOverflows++;
+}
+
+/* 32-bit count: overflow counter in the upper half, TIM2 in the lower half */
 uint32_t ulGetRunTimeCounterValue(void) {
-    return TIM2->CNT;
+    uint32_t high, low, pending;
+
+    do {
+        high    = ulStatsOverflows;
+        low     = TIM2->CNT;
+        pending = TIM2->SR & TIM_SR_UIF;
+    } while (high != ulStatsOverflows);
+
+    /* A wrap that the interrupt has not counted yet (the kernel calls
+       this function with interrupts masked) */
+    if (pending && low < 0x8000) {
+        high++;
+    }
+    return (high << 16) | low;
 }
 ```
 
@@ -171,6 +182,7 @@ static void vMonitorTask(void *pvParameters) {
 
         vTaskGetRunTimeStats(stats_buf);
         uart_send_string("\r\n=== Runtime Stats ===\r\n");
+        uart_send_string("Task            Abs Time        % Time\r\n");
         uart_send_string(stats_buf);
         uart_send_string("=====================\r\n");
     }
@@ -182,7 +194,7 @@ Typical output:
 ```
 === Runtime Stats ===
 Task            Abs Time        % Time
-IDLE            48312109        96%
+IDLE            48312109        99%
 Monitor         102340          <1%
 SensorRead      85210           <1%
 DataProcess     63420           <1%
@@ -190,9 +202,9 @@ Tmr Svc         1240            <1%
 =====================
 ```
 
-The IDLE task should dominate. If any application task exceeds 10 to 20% of CPU time, investigate whether it is busy-waiting or running a tight loop.
+IDLE is the task the kernel runs when no other task has work, so its share is the spare capacity of the system and it should be the largest. If an application task takes more than 10 to 20% of the CPU time, check whether it waits in a loop where it should block.
 
-For programmatic access (to trigger alerts or log to flash), use `uxTaskGetSystemState()`:
+To use the numbers in code (to raise an alert or write a log), call `uxTaskGetSystemState()`:
 
 ```c
 static void vCheckCpuLoad(void) {
@@ -203,8 +215,13 @@ static void vCheckCpuLoad(void) {
         task_array, 10, &total_runtime
     );
 
+    /* Work in units of 1% of the total. Multiplying a counter by 100
+       instead would overflow 32 bits after about 7 minutes at 100 kHz. */
+    total_runtime /= 100;
+    if (total_runtime == 0) return;
+
     for (UBaseType_t i = 0; i < count; i++) {
-        uint32_t pct = (task_array[i].ulRunTimeCounter * 100) / total_runtime;
+        uint32_t pct = task_array[i].ulRunTimeCounter / total_runtime;
         if (pct > 20) {
             char buf[64];
             snprintf(buf, sizeof(buf),
@@ -222,11 +239,12 @@ static void vCheckCpuLoad(void) {
 <InArticleAd />
 
 
-The `vTaskList()` function produces a formatted table of all tasks in the system:
+CPU time does not show a task that is stuck: a blocked task uses no time at all. `vTaskList()` shows the state of every task and how much stack each has left, as a table:
 
 ```c
 char list_buf[512];
 vTaskList(list_buf);
+uart_send_string("Name            State   Prio    Stack   Num\r\n");
 uart_send_string(list_buf);
 ```
 
@@ -235,37 +253,49 @@ Output:
 ```
 Name            State   Prio    Stack   Num
 IDLE            R       0       112     4
-Monitor         B       1       198     3
+Monitor         X       1       198     3
 SensorRead      B       2       156     1
 DataProcess     B       2       134     2
 Tmr Svc         B       2       220     5
 ```
 
-Each column provides diagnostic information:
-
 | Column | Meaning |
 |--------|---------|
 | Name | Task name (set at `xTaskCreate`) |
-| State | R = Running, B = Blocked, S = Suspended, D = Deleted |
+| State | X = Running (the task that called `vTaskList`), R = Ready, B = Blocked, S = Suspended, D = Deleted |
 | Prio | Current priority (may differ from base if inheritance is active) |
 | Stack | High-water mark in words (minimum free stack ever observed) |
 | Num | Task number assigned at creation |
 
-The **Stack** column is particularly important. It shows the minimum number of free stack words the task has ever had. If this number approaches zero, the task is close to overflowing its stack. A common rule of thumb: if the high-water mark drops below 20% of the total stack allocation, increase the stack size.
+Read the **Stack** column with care: it is the smallest number of free stack words the task has ever had, so a small number is the dangerous one. If it falls below about 20% of the task's stack size, make the stack larger. A task that stays in state B when it should run is waiting for something that never comes, which is the sign of the deadlock below.
 
 ## SEGGER SystemView
 
 <InArticleAd />
 
 
-SEGGER SystemView is a free real-time analysis tool that visualizes task execution, interrupts, and RTOS API calls on a timeline. It works by intercepting FreeRTOS trace hook macros, writing compact binary events into a ring buffer in RAM, and streaming that buffer to the host PC via a J-Link debug probe or UART.
+The two tables above are totals. They do not show the order of events, and the order is where these bugs are. SEGGER SystemView is a free trace tool that draws task execution, interrupts, and RTOS calls on a timeline:
+
+```text
+  Tracealyzer / SystemView Timeline
+  ──────────────────────────────────────────
+  Time (ms)  0    5    10   15   20   25
+  Task A:    ▓▓▓──────▓▓▓──────▓▓▓─────
+  Task B:    ───▓▓▓▓──────▓▓▓▓──────▓▓▓
+  Task C:    ──────────▓─────────────────
+  ISR:       ─▲────▲────▲────▲────▲────▲
+              │    │    │    │    │    │
+              interrupts
+```
 
 ### How It Works
 
+FreeRTOS has trace hooks: empty macros placed at each kernel event, which a tool can fill with its own code.
+
 1. FreeRTOS calls trace hook macros at every context switch, mutex take/give, queue send/receive, and other kernel events.
 2. The SEGGER SystemView recorder library encodes each event as a compact binary packet (typically 4 to 12 bytes) with a high-resolution timestamp.
-3. Events accumulate in a ring buffer in target RAM (typically 1 to 4 KB).
-4. The J-Link reads this buffer continuously via SWD without halting the CPU. Alternatively, a UART streaming mode sends events over serial.
+3. Events collect in a ring buffer (a buffer that overwrites its oldest entries when full) in the RAM of the board, typically 1 to 4 KB.
+4. The J-Link debug probe reads this buffer continuously over SWD, the two-wire debug port, without halting the CPU. A UART streaming mode can send the events over serial instead.
 5. The SystemView PC application decodes the stream and renders interactive timelines.
 
 ### Setup Steps
@@ -308,14 +338,14 @@ SEGGER SystemView is a free real-time analysis tool that visualizes task executi
 5. Connect the J-Link to SWD (SWDIO and SWCLK pins on the Blue Pill). Open the SystemView application on your PC, click Start Recording, and select the J-Link connection.
 </Steps>
 
-The SystemView timeline shows colored bars for each task. When a task is running, its bar is solid. When it blocks on a mutex or queue, you see a gap with an annotation showing which object it is waiting on. Context switches appear as vertical lines where one task's bar ends and another begins. This view makes deadlocks immediately visible: two tasks both show "blocked on mutex" at the same time, and neither ever resumes.
+The SystemView timeline shows one row of bars for each task. A bar is solid while the task runs. When the task blocks on a mutex or queue, the bar stops and a note names the object it waits for. A deadlock is then easy to see: two tasks both show "blocked on mutex" and neither ever runs again.
 
 ## Tracealyzer
 
 <InArticleAd />
 
 
-Percepio Tracealyzer is another professional trace analysis tool. It offers a free evaluation license and provides similar timeline visualization with additional views like CPU load graphs, communication flow diagrams, and statistical analysis of response times.
+Percepio Tracealyzer is a second trace tool, with a free evaluation license. It gives the same kind of timeline and adds other views: CPU load graphs, diagrams of which task sends to which, and statistics of response times. You need only one of the two tools for this lesson.
 
 ### Snapshot Mode vs. Streaming Mode
 
@@ -356,18 +386,18 @@ Percepio Tracealyzer is another professional trace analysis tool. It offers a fr
 6. For snapshot mode, halt the CPU after the bug occurs, then use Tracealyzer's "Read Trace" to extract the buffer from RAM via your debugger.
 </Steps>
 
-Both SystemView and Tracealyzer provide the same fundamental capability: non-intrusive recording of RTOS events with microsecond timestamps. Choose whichever is more convenient for your hardware setup. If you have a J-Link, SystemView is the easiest path. If you only have an ST-Link, Tracealyzer's snapshot mode works well.
+Both tools record RTOS events with microsecond timestamps and disturb the system very little. Choose by the hardware you have. With a J-Link, SystemView is the easiest. With only an ST-Link, use Tracealyzer's snapshot mode.
 
 ## The Bug Hunt
 
 <InArticleAd />
 
 
-Now for the core of this lesson. Below are three buggy code patterns. Each one compiles and runs, but fails under specific conditions. For each bug, you will see the buggy code, the symptom, what a trace reveals, and the fix.
+Below are three bugs. Each one compiles and runs, and fails only under certain conditions. For each you see the code, the symptom, what a trace shows, and the fix.
 
 ### Bug 1: Deadlock
 
-Two tasks share two resources (a UART port and a shared data buffer), each protected by its own mutex. Task A acquires the UART mutex first, then the buffer mutex. Task B acquires them in the opposite order. Under the right timing, both tasks acquire one mutex each and block forever waiting for the other.
+Two tasks share a UART port and a data buffer, each protected by its own mutex. Task A takes the UART mutex first, then the buffer mutex. Task B takes them in the opposite order. If the kernel switches from one task to the other between the two takes, each task holds one mutex and waits forever for the other.
 
 **Buggy code:**
 
@@ -412,11 +442,11 @@ static void vTaskB_Buggy(void *pvParameters) {
 }
 ```
 
-**Symptom:** The system runs for a few seconds (sometimes minutes), then all serial output stops. The LED heartbeat (if you have one) also stops because the scheduler is still running but both tasks are permanently blocked.
+**Symptom:** The system runs for a few seconds (sometimes minutes), then all serial output stops. The scheduler is still running (a heartbeat LED driven by another task keeps blinking), but both tasks are permanently blocked.
 
 **What the trace reveals:** In SystemView or Tracealyzer, you see Task A successfully take `xMutexUART`, then a context switch to Task B, which successfully takes `xMutexBuffer`. Task B then attempts to take `xMutexUART` and blocks. Task A resumes and attempts to take `xMutexBuffer` and blocks. From this point forward, neither task ever runs again. The trace shows two "Blocked on Mutex" events that never resolve.
 
-**Fix: Consistent lock ordering.** Always acquire mutexes in the same order everywhere in your codebase. Define a global ordering (e.g., UART before Buffer) and follow it in every task:
+**Fix: one lock order.** Decide one order for all mutexes in the program (for example, UART before Buffer) and take them in that order in every task. Then no task can hold a later mutex while it waits for an earlier one, and the circle of waiting cannot form:
 
 ```c
 /* Task B: FIXED - acquire in same order as Task A */
@@ -439,7 +469,22 @@ static void vTaskB_Fixed(void *pvParameters) {
 
 ### Bug 2: Priority Inversion
 
-A high-priority task and a low-priority task share a resource. The low-priority task acquires a binary semaphore (which has no priority inheritance), holds it while doing slow work, and a medium-priority task preempts the low-priority task. The high-priority task is starved because it is waiting for the semaphore that the low-priority task holds, but the low-priority task cannot release it because the medium-priority task keeps preempting it.
+Priority is a promise: the most urgent task that is ready runs first. Priority inversion breaks the promise without any error. It needs three tasks:
+
+1. The low-priority task takes a lock (here a binary semaphore) and starts slow work.
+2. The high-priority task wakes, wants the same lock, and must wait for the low-priority task. That wait is normal and short.
+3. A medium-priority task, which does not use the lock at all, becomes ready. It preempts the low-priority task (takes the CPU from it), because medium is above low.
+
+Now the low-priority task cannot finish and release the lock, so the high-priority task waits for as long as the medium-priority task wants to run.
+
+```text
+  High    ·······░░░░░░░░░░░░░░░░░▓▓▓
+  Medium  ·········▓▓▓▓▓▓▓▓▓▓▓▓·······
+  Low     ▓▓▓▓▓▓▓▓▓············▓▓▓····
+          ▲      ▲ ▲              ▲
+          1      2 3              Low gives the lock
+  ▓ running   ░ waiting for the lock   · not ready
+```
 
 **Buggy code:**
 
@@ -506,20 +551,20 @@ xSemaphoreGive(xResourceLock);  /* Start in "available" state */
 
 **Symptom:** The high-priority task reports wait times of 100+ ms instead of the expected 50 ms maximum. Serial output shows erratic, long delays.
 
-**What the trace reveals:** The trace timeline shows the low-priority task acquire the semaphore, then the medium-priority task preempts it (because medium > low). The medium-priority task runs for a long burst. Meanwhile the high-priority task wakes, tries to take the semaphore, and blocks. The high-priority task cannot run because the semaphore is held by the low-priority task. The low-priority task cannot run because the medium-priority task is preempting it. The medium-priority task does not even use the resource. The result: the highest-priority task in the system is effectively running at the lowest priority.
+**What the trace reveals:** The timeline shows the low-priority task take the semaphore. The high-priority task wakes, tries to take it, and blocks. The medium-priority task then runs in long bursts while the low-priority task, still holding the semaphore, gets no CPU time. The most urgent task in the system is in effect running at the lowest priority.
 
-**Fix: Use `xSemaphoreCreateMutex()` instead of `xSemaphoreCreateBinary()`.** FreeRTOS mutexes include priority inheritance. When the high-priority task blocks on a mutex held by the low-priority task, the kernel temporarily raises the low-priority task to the high-priority level. This lets it finish and release the mutex before the medium-priority task can preempt it:
+**Fix: use `xSemaphoreCreateMutex()` in place of `xSemaphoreCreateBinary()`.** A FreeRTOS mutex has priority inheritance and a binary semaphore does not. When the high-priority task blocks on a mutex that the low-priority task holds, the kernel lends the high priority to the low-priority task until it gives the mutex back. The medium-priority task can no longer preempt it:
 
 ```c
 /* FIXED: mutex with priority inheritance */
 xResourceLock = xSemaphoreCreateMutex();
 ```
 
-No other code changes are needed. The `xSemaphoreTake` and `xSemaphoreGive` API is identical for binary semaphores and mutexes. Only the creation function differs. After this fix, the trace shows the low-priority task's priority temporarily elevated to 3 while it holds the mutex, allowing it to complete without being preempted by the medium-priority task.
+No other code changes. `xSemaphoreTake` and `xSemaphoreGive` are the same for both. After the fix, the trace shows the low-priority task at priority 3 while the high-priority task waits for the mutex.
 
 ### Bug 3: Stack Overflow
 
-A task parses JSON-formatted configuration strings using a recursive descent parser. The stack usage depends on the nesting depth of the input. Small inputs work fine, but a deeply nested configuration string overflows the task's stack.
+A task reads configuration strings in a JSON-like format with a recursive parser: a function that calls itself once for each level of nested braces. Each call takes a new piece of the task's stack, so the stack use depends on the input. A flat input works. A deeply nested one overflows the stack.
 
 **Buggy code:**
 
@@ -528,7 +573,9 @@ A task parses JSON-formatted configuration strings using a recursive descent par
 static int parse_value(const char **pp, int depth);
 
 static int parse_object(const char **pp, int depth) {
-    char local_buf[32];  /* 32 bytes of stack per recursion level */
+    /* volatile so the compiler cannot remove it: about 120 bytes of
+       stack per recursion level */
+    volatile char local_buf[96];
 
     if (**pp != '{') return -1;
     (*pp)++;
@@ -541,7 +588,7 @@ static int parse_object(const char **pp, int depth) {
         /* Copy key name into local buffer */
         int i = 0;
         while (**pp && **pp != ',' && **pp != '}'
-               && **pp != '{' && i < 31) {
+               && **pp != '{' && i < 95) {
             local_buf[i++] = *(*pp)++;
         }
         local_buf[i] = '\0';
@@ -574,7 +621,7 @@ static void vParserTask_Buggy(void *pvParameters) {
         /* Large nested input: overflows the stack */
         const char *deep = "{a:{b:{c:{d:{e:{f:{g:{h:{i:{j:1}}}}}}}}}}";
         p = deep;
-        parse_value(&p, 0);  /* CRASH: ~10 levels x ~80 bytes each */
+        parse_value(&p, 0);  /* CRASH: 10 levels x ~120 bytes each */
 
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
@@ -590,14 +637,14 @@ xTaskCreate(vParserTask_Buggy, "Parser", 256, NULL, 1, NULL);
 
 **Symptom:** The system runs for one iteration, parses the small input successfully, then crashes on the deep input. If `configCHECK_FOR_STACK_OVERFLOW` is enabled, you see the stack overflow hook fire. Without it, you get a hard fault or random memory corruption.
 
-**What the trace reveals:** The trace shows the Parser task running, then a sudden stop or a hard fault exception. The `vTaskList()` output taken before the crash shows the Parser task's stack high-water mark at 12 words (48 bytes free), which is dangerously close to zero. After increasing nesting, the stack is fully consumed.
+**What the trace reveals:** The trace shows the Parser task running, then a sudden stop or a hard fault exception. The arithmetic explains it: ten levels at about 120 bytes each need $10 \times 120 = 1200$ bytes, more than the $256 \times 4 = 1024$ bytes the task has. If you shorten the input by one or two levels, the task survives, but `vTaskList()` then shows the Parser task's stack high-water mark down to a few tens of words, which is dangerously close to zero.
 
 **Fix:** Two options, from best to easiest:
 
-**Option A: Remove recursion.** Replace the recursive parser with an iterative one that uses an explicit stack on the heap:
+**Option A: Remove recursion.** Replace the recursive parser with an iterative one that tracks the nesting depth in a counter instead of on the call stack:
 
 ```c
-/* Iterative parser with explicit stack */
+/* Iterative parser: nesting depth kept in a counter */
 #define MAX_DEPTH 32
 
 static int parse_iterative(const char *input) {
@@ -620,7 +667,7 @@ static int parse_iterative(const char *input) {
 **Option B: Increase the stack.** If the recursive structure is necessary, allocate a larger stack:
 
 ```c
-/* 512 words = 2048 bytes, enough for ~20 levels of nesting */
+/* 512 words = 2048 bytes, enough for about 15 levels of nesting */
 xTaskCreate(vParserTask_Fixed, "Parser", 512, NULL, 1, NULL);
 ```
 
@@ -641,14 +688,14 @@ void vApplicationStackOverflowHook(TaskHandle_t xTask,
 }
 ```
 
-Method 2 (`configCHECK_FOR_STACK_OVERFLOW = 2`) writes a known pattern to the end of the stack and checks whether it has been overwritten. This catches most overflows but adds a small overhead to each context switch.
+With the value 2, the kernel checks at each context switch that a known pattern at the end of the stack has not been overwritten. This catches most overflows for a small cost at each switch.
 
 ## Complete Buggy Firmware
 
 <InArticleAd />
 
 
-This firmware contains all three bugs, controlled by conditional compilation. Enable one `#define` at a time to reproduce each bug independently. A monitoring task prints runtime statistics and task stack levels so you can observe the symptoms.
+This firmware contains all three bugs. Each is compiled in only when its `#define` is active, so enable one at a time. A monitor task prints the runtime statistics and the task list so that you can watch the symptoms.
 
 <Tabs>
 <TabItem label="STM32 Blue Pill">
@@ -693,15 +740,41 @@ void vApplicationStackOverflowHook(TaskHandle_t xTask,
 }
 
 /* ---------- Stats timer (TIM2 at 100 kHz) ---------- */
+static volatile uint32_t ulStatsOverflows = 0;  /* counts 16-bit wraps */
+
 void vConfigureTimerForRunTimeStats(void) {
     RCC->APB1ENR |= RCC_APB1ENR_TIM2EN;
-    TIM2->PSC = 720 - 1;
-    TIM2->ARR = 0xFFFFFFFF;
-    TIM2->CR1 = TIM_CR1_CEN;
+    TIM2->PSC  = 720 - 1;        /* 72 MHz / 720 = 100 kHz */
+    TIM2->ARR  = 0xFFFF;         /* TIM2 is a 16-bit timer on the STM32F103 */
+    TIM2->EGR  = TIM_EGR_UG;     /* Load the prescaler now */
+    TIM2->SR   = 0;
+    TIM2->DIER = TIM_DIER_UIE;   /* Interrupt on every wrap (0.655 s) */
+    NVIC_SetPriority(TIM2_IRQn, 6);
+    NVIC_EnableIRQ(TIM2_IRQn);
+    TIM2->CR1  = TIM_CR1_CEN;
 }
 
+void TIM2_IRQHandler(void) {
+    TIM2->SR = ~TIM_SR_UIF;
+    ulStatsOverflows++;
+}
+
+/* 32-bit count: overflow counter in the upper half, TIM2 in the lower half */
 uint32_t ulGetRunTimeCounterValue(void) {
-    return TIM2->CNT;
+    uint32_t high, low, pending;
+
+    do {
+        high    = ulStatsOverflows;
+        low     = TIM2->CNT;
+        pending = TIM2->SR & TIM_SR_UIF;
+    } while (high != ulStatsOverflows);
+
+    /* A wrap that the interrupt has not counted yet (the kernel calls
+       this function with interrupts masked) */
+    if (pending && low < 0x8000) {
+        high++;
+    }
+    return (high << 16) | low;
 }
 
 /* =============================================
@@ -806,7 +879,7 @@ static void vHighPriorityTask(void *pvParameters) {
 static int parse_value(const char **pp, int depth);
 
 static int parse_object(const char **pp, int depth) {
-    char local_buf[32];
+    volatile char local_buf[96];  /* volatile: keeps it on the stack */
 
     if (**pp != '{') return -1;
     (*pp)++;
@@ -817,7 +890,7 @@ static int parse_object(const char **pp, int depth) {
 
         int i = 0;
         while (**pp && **pp != ',' && **pp != '}'
-               && **pp != '{' && i < 31) {
+               && **pp != '{' && i < 95) {
             local_buf[i++] = *(*pp)++;
         }
         local_buf[i] = '\0';
@@ -1030,7 +1103,7 @@ static void vHighPriorityTask(void *pvParameters) {
 static int parse_value(const char **pp, int depth);
 
 static int parse_object(const char **pp, int depth) {
-    char local_buf[32];
+    volatile char local_buf[96];  /* volatile: keeps it on the stack */
     if (**pp != '{') return -1;
     (*pp)++;
     while (**pp && **pp != '}') {
@@ -1038,7 +1111,7 @@ static int parse_object(const char **pp, int depth) {
         if (**pp == ':') (*pp)++;
         int i = 0;
         while (**pp && **pp != ',' && **pp != '}'
-               && **pp != '{' && i < 31) {
+               && **pp != '{' && i < 95) {
             local_buf[i++] = *(*pp)++;
         }
         local_buf[i] = '\0';
@@ -1168,15 +1241,41 @@ void vApplicationStackOverflowHook(TaskHandle_t xTask,
     for (;;);
 }
 
+static volatile uint32_t ulStatsOverflows = 0;  /* counts 16-bit wraps */
+
 void vConfigureTimerForRunTimeStats(void) {
     RCC->APB1ENR |= RCC_APB1ENR_TIM2EN;
-    TIM2->PSC = 720 - 1;
-    TIM2->ARR = 0xFFFFFFFF;
-    TIM2->CR1 = TIM_CR1_CEN;
+    TIM2->PSC  = 720 - 1;        /* 72 MHz / 720 = 100 kHz */
+    TIM2->ARR  = 0xFFFF;         /* TIM2 is a 16-bit timer on the STM32F103 */
+    TIM2->EGR  = TIM_EGR_UG;     /* Load the prescaler now */
+    TIM2->SR   = 0;
+    TIM2->DIER = TIM_DIER_UIE;   /* Interrupt on every wrap (0.655 s) */
+    NVIC_SetPriority(TIM2_IRQn, 6);
+    NVIC_EnableIRQ(TIM2_IRQn);
+    TIM2->CR1  = TIM_CR1_CEN;
 }
 
+void TIM2_IRQHandler(void) {
+    TIM2->SR = ~TIM_SR_UIF;
+    ulStatsOverflows++;
+}
+
+/* 32-bit count: overflow counter in the upper half, TIM2 in the lower half */
 uint32_t ulGetRunTimeCounterValue(void) {
-    return TIM2->CNT;
+    uint32_t high, low, pending;
+
+    do {
+        high    = ulStatsOverflows;
+        low     = TIM2->CNT;
+        pending = TIM2->SR & TIM_SR_UIF;
+    } while (high != ulStatsOverflows);
+
+    /* A wrap that the interrupt has not counted yet (the kernel calls
+       this function with interrupts masked) */
+    if (pending && low < 0x8000) {
+        high++;
+    }
+    return (high << 16) | low;
 }
 
 /* ============ FIX 1: Consistent lock ordering ============ */
@@ -1505,13 +1604,14 @@ void app_main(void) {
 <InArticleAd />
 
 
-In production firmware, you want continuous health monitoring rather than manual inspection. The following pattern creates a watchdog-style task that periodically checks per-task CPU usage and raises an alert if any task exceeds its budget.
+In the field nobody reads the serial output, so the firmware must watch itself. The task below checks the CPU share of every task at a fixed interval and raises a warning when one goes over its budget.
 
 ```c
 /* cpu_monitor.c - Per-task CPU load monitoring */
 
 #include "FreeRTOS.h"
 #include "task.h"
+#include "uart.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -1533,12 +1633,15 @@ static void vCpuMonitorTask(void *pvParameters) {
             task_status_array, MAX_TASKS, &total_runtime
         );
 
+        /* Work in units of 1% of the total. Multiplying a counter by 100
+           instead would overflow 32 bits after about 7 minutes at 100 kHz. */
+        total_runtime /= 100;
         if (total_runtime == 0) continue;  /* Avoid division by zero */
 
         uart_send_string("\r\n[CPU Monitor]\r\n");
 
         for (UBaseType_t i = 0; i < task_count; i++) {
-            uint32_t pct = (task_status_array[i].ulRunTimeCounter * 100)
+            uint32_t pct = task_status_array[i].ulRunTimeCounter
                            / total_runtime;
 
             /* Always log the task's usage */
@@ -1576,21 +1679,23 @@ void cpu_monitor_init(void) {
 }
 ```
 
-Typical output:
+Typical output with the fixed firmware (the percentages are whole numbers, rounded down):
 
 ```
 [CPU Monitor]
-  IDLE         93%  stack_free=112
-  TaskA         2%  stack_free=145
-  TaskB         2%  stack_free=138
-  Low           1%  stack_free=120
-  High         <1%  stack_free=155
-  Parser       <1%  stack_free=198
-  Monitor       1%  stack_free=210
-  CpuMon       <1%  stack_free=195
+  IDLE           2%  stack_free=112
+  TaskA          0%  stack_free=145
+  TaskB          0%  stack_free=138
+  Low            7%  stack_free=120
+  Medium        89%  stack_free=170
+  ** WARNING: Medium exceeds 30% CPU **
+  High           0%  stack_free=155
+  Parser         0%  stack_free=420
+  Monitor        0%  stack_free=210
+  CpuMon         0%  stack_free=390
 ```
 
-If the IDLE percentage drops below 50%, your system is running hot. If it drops below 10%, you are likely missing deadlines and should either optimize task code or move to a faster processor.
+Here the monitor flags the Medium task: its busy loop was written to keep the CPU for the inversion demo, so almost no idle time is left. As a guide, an IDLE share below 50% leaves little reserve for a busy moment. Below 10%, tasks are probably missing deadlines: make the task code faster or move to a faster processor.
 
 ## Project Structure
 
@@ -1635,7 +1740,7 @@ If the IDLE percentage drops below 50%, your system is running hot. If it drops 
 #define configTICK_RATE_HZ                1000
 #define configMAX_PRIORITIES              5
 #define configMINIMAL_STACK_SIZE          128
-#define configTOTAL_HEAP_SIZE             ((size_t)(10 * 1024))
+#define configTOTAL_HEAP_SIZE             ((size_t)(12 * 1024))  /* fixed firmware: 2432 words of stacks */
 
 /* Runtime stats */
 #define configGENERATE_RUN_TIME_STATS        1
@@ -1698,7 +1803,7 @@ framework = espidf
 </CardGrid>
 
 :::tip[Next Lesson]
-In [Lesson 8: Zephyr RTOS Introduction](/education/rtos-programming/zephyr-rtos-introduction), you will move beyond FreeRTOS and explore Zephyr, a scalable RTOS backed by the Linux Foundation. You will port a FreeRTOS application to Zephyr, compare its threading model, and learn how Zephyr's device tree and Kconfig system manage hardware abstraction at a different level than anything FreeRTOS provides.
+In [Zephyr RTOS Introduction](/education/rtos-programming/zephyr-rtos-introduction/), you will meet Zephyr, an RTOS hosted by the Linux Foundation. You will rebuild a FreeRTOS application on Zephyr, compare its threads with FreeRTOS tasks, and see how Zephyr describes the hardware (devicetree) and selects features (Kconfig) outside your C code.
 :::
 
 <RtosProgrammingComments />
