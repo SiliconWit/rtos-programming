@@ -295,10 +295,10 @@ The shared task is the **timer service task** (also called the timer daemon). Fr
   ────────────────────────────────────────
   App Code          Timer Queue        Timer Task
   ────────          ───────────        ──────────
-  xTimerStart() ──► ┌─────────┐
+  xTimerStart() ──► ┌──────────┐
   xTimerStop()  ──► │ command  │ ──► Process cmd
   xTimerReset() ──► │ queue    │     Call callback
-                    └─────────┘     (task context,
+                    └──────────┘     (task context,
                                      not ISR context)
 ```
 
