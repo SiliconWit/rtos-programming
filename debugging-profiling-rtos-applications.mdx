@@ -637,7 +637,7 @@ xTaskCreate(vParserTask_Buggy, "Parser", 256, NULL, 1, NULL);
 
 **Symptom:** The system runs for one iteration, parses the small input successfully, then crashes on the deep input. If `configCHECK_FOR_STACK_OVERFLOW` is enabled, you see the stack overflow hook fire. Without it, you get a hard fault or random memory corruption.
 
-**What the trace reveals:** The trace shows the Parser task running, then a sudden stop or a hard fault exception. The arithmetic explains it: ten levels at about 120 bytes each need $10 \times 120 = 1200$ bytes, more than the $256 \times 4 = 1024$ bytes the task has. If you shorten the input by one or two levels, the task survives, but `vTaskList()` then shows the Parser task's stack high-water mark down to a few tens of words, which is dangerously close to zero.
+**What the trace reveals:** The trace shows the Parser task running, then a sudden stop or a hard fault exception. The arithmetic explains it: ten levels at about 120 bytes each need $10 \times 120 = 1200$ bytes, more than the $256 \times 4 = 1024$ bytes the task has. Nine levels still need 1080 bytes and overflow. If you shorten the input by two levels, to eight ($8 \times 120 = 960$ bytes), the task survives, but `vTaskList()` then shows the Parser task's stack high-water mark down to about 16 words (64 bytes), which is dangerously close to zero.
 
 **Fix:** Two options, from best to easiest:
 
