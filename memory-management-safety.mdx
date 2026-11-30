@@ -1380,28 +1380,186 @@ board = esp32dev
 framework = espidf
 ```
 
-## Experiments
+## Exercises
 
 <InArticleAd />
 
 
-<CardGrid>
-  <Card title="Switch Heap Schemes and Compare" icon="star">
-    Build the project four times, linking heap_1, heap_2, heap_4, and heap_5 in turn (with heap_1 and heap_2, remove the `xPortGetMinimumEverFreeHeapSize` call, which only heap_4 and heap_5 provide). Add a test command that calls `pvPortMalloc` and `vPortFree` with blocks of mixed sizes, and run it with each scheme. With heap_1 the memory never comes back (free does nothing). With heap_2 and heap_4, compare the free heap reported after the cycle. Log your findings and note which scheme recovers all the memory.
-  </Card>
+The exercises use the STM32F103C8 (20 KB of SRAM, 20,480 bytes) with FreeRTOS. A stack word is 4 bytes. Where a size comes from the linker map file of the build, it is given.
 
-  <Card title="Implement a Custom Allocator" icon="rocket">
-    Write a simple bump allocator that hands out memory from a fixed byte array, incrementing a pointer for each allocation and never freeing. Integrate it as a replacement for pvPortMalloc by defining your own pvPortMalloc and vPortFree functions. Measure how much faster it is than heap_4 by timing 1000 allocations.
-  </Card>
+### Exercise 1: Does the command processor fit?
 
-  <Card title="Add a Memory Leak Detector" icon="setting">
-    Modify the pool allocator to track which task allocated each block (store the task handle alongside the pointer). In the monitor task, print any blocks that have been held for longer than 10 seconds. This simulates a simple leak detector that identifies tasks holding resources too long.
-  </Card>
+The memory-safe command processor of this lesson goes into a small pump controller, and the RAM must be planned before more features are added. All kernel objects are static, but the build still keeps a 4 KB heap.
 
-  <Card title="Tune Stack Sizes with Watermarks" icon="open-book">
-    Start every task with a generous stack (512 words). Run all commands including "stress". Check the high-water marks from the "status" output. Reduce each task's stack to its measured peak usage plus a 30% margin. Rebuild and verify no overflows occur. Document the before and after SRAM usage.
-  </Card>
-</CardGrid>
+```text title="Exercise 1: where the 20 KB goes"
+ 0x20000000                   0x20005000
+ ├──────────────────────────────┤
+ │stacks│heap│pool│...│ free │MSP│
+```
+
+**Given:**
+- Stacks: UartRx 256 words, Command 256, Monitor 384, Idle 128, Timer service 128
+- From the map file: each `StaticTask_t` 92 B, each `StaticQueue_t` and `StaticSemaphore_t` 80 B
+- Command queue and pool queue: 8 pointers each (4 B); the mutex is static too
+- Pool: 8 blocks of 64 B; `configTOTAL_HEAP_SIZE` 4096 B
+- HAL and application `.data` and `.bss`: 1,200 B; main stack (MSP) reserved by the linker script: 1,024 B
+
+**Find:** the bytes used by the stacks, the total RAM used, the RAM left, and the RAM left when the unused heap is removed.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Stacks.** $(256 + 256 + 384 + 128 + 128) \times 4 = 1152 \times 4 = 4{,}608$ B. ✅
+
+2. **Kernel objects.** 5 TCBs $\times$ 92 = 460 B; two queues and the mutex $3 \times 80 = 240$ B; queue storage $2 \times 8 \times 4 = 64$ B. ✅
+
+3. **Buffers.** Pool $8 \times 64 = 512$ B; heap 4,096 B. ✅
+
+4. **Total.** $4608 + 460 + 240 + 64 + 512 + 4096 + 1200 + 1024 = 12{,}204$ B, 59.6 percent of the SRAM. Left: $20{,}480 - 12{,}204 = 8{,}276$ B. ✅
+
+5. **Without the heap.** Nothing in this program calls `pvPortMalloc`, so set
+
+   ```c
+   #define configSUPPORT_DYNAMIC_ALLOCATION   0
+   ```
+   and leave out the heap file: $8{,}276 + 4{,}096 = 12{,}372$ B left, and a call that would use the heap no longer compiles. ✅
+
+6. **Answer and check.** <span data-check="4608" data-unit="B" data-tol="0.5" data-label="Stacks" /> <span data-check="12204" data-unit="B" data-tol="1" data-label="Total RAM used" /> <span data-check="8276" data-unit="B" data-tol="1" data-label="RAM left" /> <span data-check="12372" data-unit="B" data-tol="1" data-label="RAM left without the heap" /> Check the list against the map file: every buffer above appears there with its address and size, so a forgotten one shows up before the board does. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: Stack sizes from the watermarks
+
+After a long test that ran every command, including `stress`, `vTaskList()` printed the table below. You set each stack to what the task used plus 30 percent, rounded up to a multiple of 8 words.
+
+```text title="Exercise 2: vTaskList after the test"
+ Name     State Prio Stack
+ UartRx   B     2    82
+ Command  B     2    104
+ Monitor  X     1    156
+ IDLE     R     0    58
+```
+
+**Given:**
+- Present stack sizes: UartRx 256 words, Command 256, Monitor 384, IDLE 128
+- The Stack column is the high-water mark: the fewest words that were ever free
+
+**Find:** the words each task used, its new stack size, and the RAM saved in all.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Used.** Size minus watermark: UartRx $256 - 82 = 174$, Command $256 - 104 = 152$, Monitor $384 - 156 = 228$, IDLE $128 - 58 = 70$ words. ✅
+
+2. **New sizes.** $174 \times 1.3 = 226.2 \to 232$; $152 \times 1.3 = 197.6 \to 200$; $228 \times 1.3 = 296.4 \to 304$; $70 \times 1.3 = 91 \to 96$ words. ✅
+
+3. **Saved.** Before $256 + 256 + 384 + 128 = 1{,}024$ words, after $232 + 200 + 304 + 96 = 832$ words: 192 words, 768 B. ✅
+
+4. **In code.**
+
+   ```c
+   #define UART_RX_STACK_SIZE    232
+   #define CMD_TASK_STACK_SIZE   200
+   #define MONITOR_STACK_SIZE    304
+   #define configMINIMAL_STACK_SIZE  96   /* the idle task */
+   ```
+   Keep `configCHECK_FOR_STACK_OVERFLOW` at 2 after the change, and run the long test again. ✅
+
+5. **Answer and check.** <span data-check="174" data-unit="words" data-tol="0.5" data-label="UartRx used" /> <span data-check="304" data-unit="words" data-tol="0.5" data-label="New Monitor stack" /> <span data-check="768" data-unit="B" data-tol="0.5" data-label="RAM saved" /> A watermark only covers the paths the test ran: a command or an error branch that was never tried can go deeper, which is why the 30 percent stays. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: A heap with room but no space
+
+A gateway on the same family of chips keeps `heap_4` with 8 KB for messages of different sizes. After two weeks, a request for a 1,500-byte JSON buffer fails, although the heap statistics show plenty of free memory. A dump of the heap gives the blocks below, each size with its 8-byte header.
+
+```text title="Exercise 3: the heap after two weeks"
+ ┌────┬───┬───────┬───┬──┬───┬─────┬────┐
+ │1024│512│ 2048  │768│256│640│1536│1408│
+ │used│fr │ used  │fr │us│fr │used│free│
+ └────┴───┴───────┴───┴──┴───┴─────┴────┘
+```
+
+**Given:**
+- Blocks in order (bytes): used 1024, free 512, used 2048, free 768, used 256, free 640, used 1536, free 1408
+- `heap_4` adds an 8-byte header to each request and rounds the total up to a multiple of 8
+- Fragmentation measure: $1 - \text{largest free} / \text{total free}$
+
+**Find:** the total free memory, the largest free block, the block size a 1,500-byte request needs, the fragmentation, and the size of a 300-byte request.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Free.** $512 + 768 + 640 + 1408 = 3{,}328$ B, 41 percent of the heap. ✅
+
+2. **Largest.** 1,408 B. `heap_4` joins free blocks only when they touch, and here a used block sits between each pair. ✅
+
+3. **The request.** $1500 + 8 = 1508$, rounded up to 1,512 B. No free block is that large, so `pvPortMalloc` returns NULL with 3,328 B free. ✅
+
+4. **Fragmentation.** $1 - 1408 / 3328 = 0.577$: 57.7 percent of the free memory is in pieces too small for the largest block. ✅
+
+5. **A small request.** $300 + 8 = 308 \to 312$ B. ✅
+
+6. **The fix.** Give the large buffers their own memory and keep the heap for small, short-lived blocks:
+
+   ```c
+   static uint8_t json_buf[2][1536];        /* two fixed buffers, never freed */
+   ```
+   With the two 1,536-byte buffers out of the heap, the heap serves only requests up to a few hundred bytes, which always find a gap. ✅
+
+7. **Answer and check.** <span data-check="3328" data-unit="B" data-tol="0.5" data-label="Total free" /> <span data-check="1408" data-unit="B" data-tol="0.5" data-label="Largest free block" /> <span data-check="1512" data-unit="B" data-tol="0.5" data-label="Block for a 1,500-byte request" /> <span data-check="57.7" data-unit="%" data-tol="0.2" data-label="Fragmentation" /> `xPortGetFreeHeapSize()` reports 3,328 B here: the total says nothing about the largest block. Log `xPortGetHeapStats()`, whose `xSizeOfLargestFreeBlockInBytes` shows the problem weeks before the failure. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: A burst of commands and the pool
+
+A test PC sends commands to the controller in bursts: 16 commands back to back, each 24 characters plus a newline, at 115200 baud (10 bits a character). The UartRx task takes a 64-byte pool block at the first character of a command and the Command task gives it back when it has handled the command, 6 ms each.
+
+```text title="Exercise 4: one block for each command"
+ pool  [■][■][■][■][■][■][■][■]  8 blocks
+ rx    cmd1 cmd2 cmd3 ...  2.17 ms each
+ work       6 ms   6 ms   6 ms ...
+```
+
+**Given:**
+- 25 characters a command, 10 bits each, 115200 baud
+- Command task: 6 ms a command, one at a time; a block is in use from the first character until the command is handled
+- Pool of 8 blocks; when it is empty, UartRx must wait, and the UART holds only one received byte
+
+**Find:** the time one command takes on the wire, the largest number of blocks in use during the burst, the time when the last command is handled, and a pool size that is enough.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **One command.** $25 \times 10 / 115200 = 2.17$ ms. ✅
+
+2. **Blocks in use.** Commands arrive every 2.17 ms and leave every 6 ms, so the count grows by about $1 - 2.17 / 6 = 0.64$ a command. Stepping through the 16 arrivals and completions (in Python) gives a peak of 11 blocks, at 30.4 ms. ✅
+
+3. **The last command.** It is fully received at $16 \times 2.17 = 34.7$ ms, but the Command task is busy until then with earlier ones; it finishes all 16 at 98.2 ms. ✅
+
+4. **With 8 blocks.** The ninth block is needed while 8 are still in use, so UartRx waits for a block. A byte arrives every 86.8 µs and the UART keeps only one, so characters are lost and a command is corrupted. ✅
+
+5. **The size.** 11 blocks plus a margin: 16 blocks, $16 \times 64 = 1{,}024$ B (512 B more than now), or limit the PC to 8 commands before it waits for a reply. ✅
+
+6. **Answer and check.** <span data-check="2.17" data-unit="ms" data-tol="0.02" data-label="One command on the wire" /> <span data-check="11" data-unit="blocks" data-tol="0.5" data-label="Peak blocks in use" /> <span data-check="98.2" data-unit="ms" data-tol="0.3" data-label="Last command handled" /> The pool cannot fragment, but it can run out: size it from the burst, like a queue. ✅
+
+</Steps>
+
+</details>
 
 :::tip[Next Lesson]
 In [Software Timers and Interrupt Management](/education/rtos-programming/software-timers-interrupt-management/), you will run functions after a delay or at a fixed period without a task for each one. You will also connect hardware interrupts to FreeRTOS with deferred interrupt processing: a short interrupt routine signals a task, and the task does the real work.
