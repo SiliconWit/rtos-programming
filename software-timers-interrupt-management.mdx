@@ -1155,7 +1155,7 @@ framework = espidf
 ```
 
 :::tip[Instrument it]
-A monitor's readings are only comparable if they are taken on a steady cadence, and a software timer is how you get one: fire every 100 ms or every minute, take the reading, and let the rest of the system work in between. Even spacing is what makes a trend mean something and lets you compute rates and averages correctly. Run the sampling off a timer rather than a loop with delays, and the data you [log or stream](/education/iot-systems/) to [a broker you run](/education/iot-systems/mqtt-broker-setup-secure-connection/) lines up cleanly in time.
+A monitor's readings are comparable only if they are taken on a steady cadence, and a timer gives you one: fire every 100 ms or every minute, take the reading, and let the rest of the system work in between. Even spacing is what makes a trend mean something and lets you compute rates and averages correctly, for example litres per minute from a flow sensor. Stamp each reading with the time the timer fired, not the time it was sent, and check the spacing on a logic analyser once. The [water tank monitor](/build/water-tank-monitor/) build turns evenly spaced level readings into use per day and hours until empty.
 :::
 
 ## Experiments

@@ -1002,7 +1002,7 @@ The display task has the lowest priority and is slow: it sends a whole frame ove
 ```
 
 :::tip[Instrument it]
-A reliable monitor is built on a queue. One task only reads the sensor on a strict schedule and puts each sample into the queue. Another task takes the samples out and writes them to an SD card, a screen, or a radio. Because the two are separate, a slow write or a network stop does not make you miss a reading: the sampling task keeps its timing while the consumer recovers. Size the queue for the longest stop you expect, and the device keeps every event before it [sends them onward](/education/iot-systems/) to a broker you run, or to [siliconwit.io](https://siliconwit.io), our monitoring service, which keeps the record; it works with any MQTT client.
+A reliable monitor is built on a queue. One task only reads the sensor on a strict schedule (for example an ADXL345 every 10 ms) and puts each sample into the queue; another takes the samples out and writes them to an SD card, a screen or a radio. A slow write or a network outage then does not cost a reading, because the sampling task keeps its timing while the consumer recovers; size the queue for the longest outage you expect, and count any samples dropped. Any MQTT broker you run can take the readings afterwards; [siliconwit.io](https://siliconwit.io), our monitoring service, keeps them as a record and shows the gaps if any.
 :::
 
 ## Breaking It: Queue Overflow

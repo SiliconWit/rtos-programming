@@ -1022,7 +1022,7 @@ clean:
 ```
 
 :::tip[Instrument it]
-When a device does several things at once, the sensor read must not wait its turn. Give the sampling task a high enough priority that it preempts housekeeping and runs on time, so your timestamps are honest and fast events are not missed while the CPU was busy redrawing a screen. Scheduling is what keeps measurement trustworthy on a loaded device, the foundation for data you can actually rely on.
+When a device does several things at once, the sensor read must not wait its turn. Give the sampling task a priority high enough that it preempts housekeeping and runs on time, so the timestamps are honest and a fast event is not missed while the CPU redraws a screen. Check it by toggling a spare pin at each sample and watching the spacing on a logic analyser while the device is busy with Wi-Fi. The [machine condition monitor](/build/machine-condition-monitor/) build relies on exactly this, sampling vibration on time while it reports.
 :::
 
 ## Experiments
