@@ -1158,28 +1158,206 @@ framework = espidf
 A monitor's readings are comparable only if they are taken on a steady cadence, and a timer gives you one: fire every 100 ms or every minute, take the reading, and let the rest of the system work in between. Even spacing is what makes a trend mean something and lets you compute rates and averages correctly, for example litres per minute from a flow sensor. Stamp each reading with the time the timer fired, not the time it was sent, and check the spacing on a logic analyser once. The [water tank monitor](/build/water-tank-monitor/) build turns evenly spaced level readings into use per day and hours until empty.
 :::
 
-## Experiments
+## Exercises
 
 <InArticleAd />
 
 
-<CardGrid>
-  <Card title="Long-Press Detection" icon="star">
-    Modify the debounce timer callback to start a second one-shot timer (500 ms) when a button press is confirmed. If the button is still held when the second timer fires, register it as a long press. Use long presses to cycle through sub-patterns for each LED. This gives you eight patterns (four short-press, four long-press) with only four buttons.
-  </Card>
+The exercises use the STM32F103 at 72 MHz with FreeRTOS, a 1 ms tick and the interrupt settings of this lesson: 4 priority bits, `configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY` 5. A switch from one task to another takes 8 µs.
 
-  <Card title="Interrupt-Driven UART Receive" icon="rocket">
-    Enable the USART1 receive interrupt on the STM32 and use `xQueueSendFromISR` to push received bytes into a queue. A parser task reads the queue and interprets single-character commands: '1' through '4' to toggle specific LEDs, 'p' to print the current press counts. This combines UART ISR handling with the GPIO ISR handling from the main project.
-  </Card>
+### Exercise 1: From a limit switch to the task
 
-  <Card title="Timer-Based LED Brightness" icon="setting">
-    Replace the simple on/off LED control with a software PWM. Create an auto-reload timer at 1 ms period. In the timer callback, increment a counter and compare it against a duty cycle threshold to set each LED pin. Vary the duty cycle based on button press count (more presses means brighter). This demonstrates auto-reload timers and shows the limits of software PWM timing resolution.
-  </Card>
+A packing machine stops its carriage when a limit switch closes. The switch is on an EXTI interrupt; the routine gives a semaphore, and a handler task at the highest task priority stops the motor. You need the worst delay from the switch edge to the first line of the handler task.
 
-  <Card title="Interrupt Latency Measurement" icon="open-book">
-    Toggle a spare GPIO pin high at the start of each ISR and low at the end. Connect an oscilloscope or logic analyzer to measure the time from button press to ISR entry, ISR duration, and the time from ISR exit to the first instruction of the woken handler task. Compare latency with and without the `portYIELD_FROM_ISR` call to see its effect on task response time.
-  </Card>
-</CardGrid>
+```text title="Exercise 1: the path of one edge"
+ edge ▼
+ ├ masked by a critical section, 25 µs
+ ├ interrupt entry, 12 cycles
+ ├ routine, 1.5 µs
+ ├ switch to the task, 8 µs
+ └ handler task runs
+```
+
+**Given:**
+- Longest critical section anywhere in the firmware: 25 µs (it holds off this interrupt)
+- Interrupt entry: 12 CPU cycles at 72 MHz; the routine: 1.5 µs
+- Case A: the routine ends with `portYIELD_FROM_ISR(xWoken)`; case B: it does not, and the handler runs at the next tick
+
+**Find:** the worst-case delay in case A and in case B.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Entry.** $12 / 72\ \text{MHz} = 0.17$ µs. ✅
+
+2. **Case A.** $25 + 0.17 + 1.5 + 8 = 34.7$ µs. The critical section is the largest part: the interrupt itself is fast. ✅
+
+3. **Case B.** Without the yield, the woken task waits for the next tick, up to 1 ms: $25 + 0.17 + 1.5 + 1000 + 8 = 1{,}034.7$ µs, thirty times longer. ✅
+
+4. **The routine.**
+
+   ```c
+   void EXTI4_IRQHandler(void)
+   {
+       BaseType_t xWoken = pdFALSE;
+       EXTI->PR = EXTI_PR_PR4;
+       xSemaphoreGiveFromISR(xLimitSem, &xWoken);
+       portYIELD_FROM_ISR(xWoken);
+   }
+   ```
+   ✅
+
+5. **Answer and check.** <span data-check="34.7" data-unit="µs" data-tol="0.2" data-label="Worst delay, case A" /> <span data-check="1034.7" data-unit="µs" data-tol="1" data-label="Worst delay, case B" /> At a carriage speed of 0.5 m/s, 34.7 µs is 0.017 mm of travel and 1,034.7 µs is 0.52 mm. If the stop must never wait for software, cut the motor drive with the switch in hardware and use the interrupt to report it. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: How long does the debounce take?
+
+A front panel button bounces for up to 8 ms when pressed. Each edge resets the 50 ms one-shot timer of this lesson. You want to know when the press is reported, measured from the first edge.
+
+```text title="Exercise 2: bounces and the timer"
+ tick  0    8          58 ms
+       ├────┼───────────┤
+ pin   ┌┐┌┐┌───────────────
+       ┘└┘└┘
+ timer      ├── 50 ticks ──► fires
+```
+
+**Given:**
+- Tick 1 ms; the period is `pdMS_TO_TICKS(50)`
+- The last bounce comes 8 ms after the first edge, at any moment within a tick
+- A timer reset at tick count $n$ expires at tick $n + 50$
+- A second one-shot timer of 500 ms starts when the press is confirmed, to detect a long press
+
+**Find:** the period in ticks, the shortest and longest time from the last edge to the callback, the time from the first edge to the callback (longest), and the same shortest and longest times at a 100 Hz tick.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Ticks.** $50 \times 1000 / 1000 = 50$ ticks. ✅
+
+2. **After the last edge.** The reset sees the tick count of the tick that has started; the edge can come just after it (the timer then runs 49.x ms) or just before the next one (50 ms). So 49 to 50 ms. ✅
+
+3. **From the first edge.** $8 + 50 = 58$ ms at the longest. The operator sees the press accepted in under 60 ms, which feels immediate. ✅
+
+4. **At 100 Hz.** 5 ticks of 10 ms: 40 to 50 ms after the last edge. Still longer than the 8 ms of bounce, but a button that bounces for 45 ms would now be reported during the bounce. ✅
+
+5. **Long press.** The second timer runs `pdMS_TO_TICKS(500)` = 500 ticks from the confirmation, so a press counts as long when held for about 558 ms or more:
+
+   ```c
+   static void vDebounceCb(TimerHandle_t t)
+   {
+       uint32_t id = (uint32_t)pvTimerGetTimerID(t);
+       if (button_is_down(id)) {
+           record_press(id);
+           xTimerStart(xLongTimer[id], 0);   /* in the timer task: no FromISR */
+       }
+   }
+   ```
+   ✅
+
+6. **Answer and check.** <span data-check="50" data-unit="ticks" data-tol="0.5" data-label="Period in ticks" /> <span data-check="49" data-unit="ms" data-tol="0.5" data-label="Shortest, last edge to callback" /> <span data-check="58" data-unit="ms" data-tol="0.5" data-label="Longest, first edge to callback" /> <span data-check="40" data-unit="ms" data-tol="0.5" data-label="Shortest at 100 Hz" /> The tick sets the resolution of every software timer: one tick of uncertainty at each start. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: Interrupt priorities in hex
+
+You review the interrupt setup of a motor controller. The STM32 keeps a priority in the top 4 bits of an 8-bit register, so priority $p$ is stored as $p \times 16$. `taskENTER_CRITICAL()` writes `configMAX_SYSCALL_INTERRUPT_PRIORITY` into BASEPRI.
+
+```text title="Exercise 3: the interrupts"
+ prio  source            calls FreeRTOS
+ 1     overcurrent       no
+ 3     encoder capture   xQueueSendFromISR
+ 6     UART receive      xQueueSendFromISR
+ 6     buttons (EXTI)    xTimerResetFromISR
+ 15    SysTick, PendSV   (the kernel)
+```
+
+**Given:**
+- 4 priority bits; `configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY` 5
+- The priorities in the sketch, set with `NVIC_SetPriority()`
+
+**Find:** the value of BASEPRI inside a critical section, the register byte of the UART interrupt, the register byte of SysTick and PendSV, which interrupt is set up wrongly, and the register byte it should have.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **BASEPRI.** $5 \times 16 = 80$ = 0x50. Inside a critical section every interrupt with a byte of 0x50 or more is held off. ✅
+
+2. **UART.** $6 \times 16 = 96$ = 0x60: held off in critical sections, allowed to call FromISR functions. ✅
+
+3. **Kernel.** $15 \times 16 = 240$ = 0xF0, the least urgent. ✅
+
+4. **The fault.** The encoder capture (0x30) is more urgent than 0x50, so critical sections do not hold it off, yet it calls `xQueueSendFromISR()`. It can enter while the kernel is changing a list and corrupt it. `configASSERT` in `vPortValidateInterruptPriority()` catches this during development. ✅
+
+5. **The fix.** Either keep priority 3 and pass the count through a plain variable that a task reads (no kernel call), or move the encoder to priority 5:
+
+   ```c
+   NVIC_SetPriority(TIM2_IRQn, 5);     /* register byte 0x50 */
+   ```
+   The overcurrent interrupt at priority 1 (0x10) stays: it calls nothing in FreeRTOS, so no critical section can ever delay the motor shutdown. ✅
+
+6. **Answer and check.** <span data-check="80" data-tol="0.5" data-label="BASEPRI in a critical section (hex is fine)" /> <span data-check="96" data-tol="0.5" data-label="UART register byte (hex is fine)" /> <span data-check="240" data-tol="0.5" data-label="SysTick and PendSV register byte (hex is fine)" /> <span data-check="80" data-tol="0.5" data-label="Encoder register byte after the fix (hex is fine)" /> A smaller number is more urgent: 0x10 beats 0x50 beats 0xF0. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: A critical section that loses UART bytes
+
+A service tool talks to the controller over USART1 at 115200 baud. The STM32F103 USART keeps one received byte; if the next byte arrives before the routine reads it, the first is lost (an overrun). One task formats a status line with `snprintf` inside `taskENTER_CRITICAL()`, which takes 140 µs.
+
+```text title="Exercise 4: bytes against the critical section"
+ bytes  │    │    │    │    │
+        0   87  174  260  347 µs
+ crit   ├──── 140 µs ────┤
+ byte 1 waits ...... byte 2 lands: overrun
+```
+
+**Given:**
+- 10 bits a byte; the UART interrupt (priority 6) is held off by the critical section
+- Interrupt entry 0.17 µs; the receive routine 3 µs
+- The tool may later run at 921600 baud
+
+**Find:** the time between bytes, the longest critical section that loses no byte at 115200 baud, and the same two numbers at 921600 baud.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Byte time.** $10 / 115200 = 86.8$ µs. ✅
+
+2. **Longest critical section.** A byte must be read before the next one completes: $86.8 - 0.17 - 3 = 83.6$ µs. The 140 µs section is too long, so a byte is lost whenever a byte arrives near its start. ✅
+
+3. **At 921600 baud.** $10 / 921600 = 10.85$ µs between bytes, and only $10.85 - 3.17 = 7.7$ µs for a critical section. ✅
+
+4. **The fix.** Copy under the lock, format outside it:
+
+   ```c
+   status_t copy;
+   taskENTER_CRITICAL();
+   copy = g_status;                 /* about 1 µs */
+   taskEXIT_CRITICAL();
+   snprintf(line, sizeof line, "%u %u\r\n", copy.presses, copy.mode);
+   ```
+   Or receive with DMA into a ring buffer, which does not need the CPU for each byte. ✅
+
+5. **Answer and check.** <span data-check="86.8" data-unit="µs" data-tol="0.2" data-label="Byte time at 115200" /> <span data-check="83.6" data-unit="µs" data-tol="0.2" data-label="Longest critical section at 115200" /> <span data-check="10.85" data-unit="µs" data-tol="0.05" data-label="Byte time at 921600" /> <span data-check="7.7" data-unit="µs" data-tol="0.1" data-label="Longest critical section at 921600" /> Every critical section in the program counts, not only those near the UART code. ✅
+
+</Steps>
+
+</details>
 
 :::tip[Next Lesson]
 In [Debugging and Profiling RTOS Applications](/education/rtos-programming/debugging-profiling-rtos-applications/), you will find bugs that only show up in the timing between tasks. You will collect FreeRTOS runtime statistics, record task timelines with SEGGER SystemView or Tracealyzer, and diagnose a deadlock, a priority inversion, and a stack overflow planted in ready-made firmware.
