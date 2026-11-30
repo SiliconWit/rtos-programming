@@ -1779,28 +1779,188 @@ board = esp32dev
 framework = espidf
 ```
 
-## Experiments
+## Exercises
 
 <InArticleAd />
 
 
-<CardGrid>
-  <Card title="Add a Queue Overflow Bug" icon="star">
-    Add a fourth bug to the firmware: a producer task that sends to a queue faster than the consumer reads. Use `uxQueueMessagesWaiting()` in the monitor task to display fill level over time. Implement a fix using either a deeper queue or a timeout on `xQueueSend` that discards stale data.
-  </Card>
+The exercises use the STM32F103 at 72 MHz with FreeRTOS, a 1 ms tick and the 100 kHz run-time stats timer of this lesson (TIM2, one count every 10 µs).
 
-  <Card title="Implement a Watchdog Timer" icon="rocket">
-    Add a software watchdog using a FreeRTOS timer. Each critical task must call a "check-in" function every N milliseconds. If any task misses its deadline, the watchdog prints which task is hung and optionally triggers a system reset. Test it by deliberately creating a deadlock and verifying the watchdog catches it.
-  </Card>
+### Exercise 1: Where the CPU time goes
 
-  <Card title="SystemView Streaming over UART" icon="setting">
-    If you do not have a J-Link, configure SEGGER SystemView to stream events over UART instead of RTT. Replace the RTT up-buffer write function with a UART transmit. Connect to SystemView on the PC using the UART recording mode. Compare the overhead of UART streaming vs. RTT (J-Link) streaming.
-  </Card>
+A conveyor monitor reads a vibration sensor, processes the data and reports over Wi-Fi. Customers say the display lags. You read the run-time counters over a 10 s window, and the CPU monitor allows any one task at most 30 percent.
 
-  <Card title="Profile Interrupt Latency" icon="open-book">
-    Configure a GPIO interrupt (button press) and measure the time from the interrupt trigger to the start of the ISR using the stats timer. Log the latency over 1000 interrupts and compute the min, max, and average. Then add a long critical section (`taskENTER_CRITICAL`) in another task and observe how it increases worst-case interrupt latency.
-  </Card>
-</CardGrid>
+```text title="Exercise 1: counts in 10 s at 100 kHz"
+ Task          Abs Time
+ SensorRead      64000
+ DataProcess    318000
+ Comms          151000
+ Logger          47000
+ Monitor          8000
+ IDLE           412000
+```
+
+**Given:**
+- The counts above, taken over the same 10 s (1,000,000 counts in all)
+- DataProcess runs every 20 ms
+- `vTaskGetRunTimeStats()` prints each percentage rounded down to a whole number
+
+**Find:** the share of DataProcess and of IDLE, the number the stats table prints for DataProcess, and the average time of one DataProcess run.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Total.** $64 + 318 + 151 + 47 + 8 + 412 = 1{,}000$ thousand counts: 10 s at 100 kHz, so nothing is missing. ✅
+
+2. **Shares.** DataProcess $318{,}000 / 1{,}000{,}000 = 31.8$ percent; IDLE 41.2 percent; SensorRead 6.4, Comms 15.1, Logger 4.7, Monitor 0.8. ✅
+
+3. **Printed.** The table shows 31% for DataProcess (31.8 rounded down) and `<1%` for Monitor. ✅
+
+4. **One run.** 50 runs a second: $0.318 \times 20\ \text{ms} = 6.36$ ms of CPU each time. ✅
+
+5. **What to do.** DataProcess is over its 30 percent budget, and with IDLE at 41 percent a burst of network traffic leaves the display task little time. Measure the slowest run with a GPIO pulse, then make the processing faster (for example a fixed-point FFT) before you change any priority. ✅
+
+6. **Answer and check.** <span data-check="31.8" data-unit="%" data-tol="0.1" data-label="DataProcess share" /> <span data-check="41.2" data-unit="%" data-tol="0.1" data-label="IDLE share" /> <span data-check="31" data-unit="%" data-tol="0.5" data-label="Printed for DataProcess" /> <span data-check="6.36" data-unit="ms" data-tol="0.02" data-label="Average DataProcess run" /> An average hides the slow run that causes the lag; the counters tell you where to look, not the worst case. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: The stats timer in hex
+
+You want a finer stats timer for short tasks: 1 MHz in place of 100 kHz. The timer clock is 72 MHz, the prescaler divides by `PSC + 1`, and TIM2 counts 16 bits; an overflow interrupt extends the count to 32 bits.
+
+```text title="Exercise 2: TIM2 wraps, the count goes on"
+ CNT  ╱│  ╱│  ╱│
+     ╱ │ ╱ │ ╱ │
+    ╱  │╱  │╱  │   0xFFFF, then 0
+ high  0   1   2   3  (overflows)
+```
+
+**Given:**
+- Timer clock 72 MHz; counter 16 bits; the extended count 32 bits
+- Present setting 100 kHz; new setting 1 MHz
+
+**Find:** the PSC value for 100 kHz, the time between wraps at 100 kHz, the PSC value for 1 MHz, the time between wraps at 1 MHz, and how long the 32-bit count lasts at 1 MHz.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **PSC for 100 kHz.** $72{,}000{,}000 / 100{,}000 - 1 = 719$ = 0x2CF. ✅
+
+2. **Wrap at 100 kHz.** $65{,}536 / 100{,}000 = 0.655$ s. ✅
+
+3. **PSC for 1 MHz.** $72 - 1 = 71$ = 0x47. ✅
+
+4. **Wrap at 1 MHz.** $65{,}536 / 1{,}000{,}000 = 65.5$ ms: the overflow interrupt runs 15 times a second, still nothing. ✅
+
+5. **32-bit count.** $2^{32} / 10^6 = 4{,}295$ s = 71.6 minutes. Each task's total is also a 32-bit number, so after 71.6 minutes the totals wrap and the percentages printed after that are wrong. For a monitor that runs for weeks, keep each task's counter from the last check and use the difference over a short window. The CPU monitor of this lesson divides the totals since start, which is right for a bench test of a few hours. ✅
+
+   ```c
+   TIM2->PSC = 72 - 1;            /* 0x47: 1 MHz, one count per µs */
+   ```
+
+6. **Answer and check.** <span data-check="719" data-tol="0.5" data-label="PSC for 100 kHz (hex is fine)" /> <span data-check="655.36" data-unit="ms" data-tol="0.1" data-label="Wrap at 100 kHz" /> <span data-check="71" data-tol="0.5" data-label="PSC for 1 MHz (hex is fine)" /> <span data-check="71.6" data-unit="min" data-tol="0.1" data-label="32-bit count at 1 MHz" /> At 100 kHz the same count lasts 11.9 hours, the number in the lesson. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: A watchdog that watches every task
+
+The conveyor monitor must reset itself if any task stops. A supervisor task runs every 500 ms. It reloads the independent watchdog (IWDG) only if every monitored task has checked in recently enough. The Comms task can legally block for 3 s on a network timeout, then it retries; it normally runs every 1 s.
+
+```text title="Exercise 3: who watches whom"
+ SensorRead  ┐
+ DataProcess ├─► check-in ─► Supervisor
+ Comms       ┘   times      every 500 ms
+                                 │ reload
+                                 ▼
+                         IWDG, LSI clock
+```
+
+**Given:**
+- Check-in limits: SensorRead 30 ms (period 10 ms), DataProcess 150 ms (period 50 ms), Comms to be chosen
+- IWDG clock: the LSI oscillator, 40 kHz typical, 30 to 60 kHz on this chip; prescaler 64; timeout $= 64 \times (RL + 1) / f_{LSI}$
+- Wanted: about 2 s at 40 kHz
+
+**Find:** the Comms limit, the reload value RL, the shortest and longest IWDG timeout, and the longest time from a DataProcess hang to the reset.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Comms limit.** A healthy Comms task can be silent for its 3 s timeout plus its 1 s period. A limit equal to the 3 s timeout would reset a working device each time the network is slow. With 1 s of margin: 5 s. ✅
+
+2. **Reload.** $RL + 1 = 2 \times 40{,}000 / 64 = 1{,}250$, so RL = 1,249 = 0x4E1. ✅
+
+3. **Timeout range.** At 60 kHz: $64 \times 1250 / 60{,}000 = 1.333$ s. At 30 kHz: 2.667 s. The supervisor reloads every 500 ms, well inside even the shortest. ✅
+
+4. **A DataProcess hang.** The supervisor still reloads while less than 150 ms have passed since the last check-in, so the last reload comes at most 150 ms after the hang; the first check that fails comes at most $150 + 500 = 650$ ms after it. The IWDG counts from the last reload, so the reset comes at most $150 + 2{,}667 = 2{,}817$ ms after the hang. ✅
+
+5. **The supervisor.**
+
+   ```c
+   for (;;) {
+       vTaskDelay(pdMS_TO_TICKS(500));
+       TickType_t now = xTaskGetTickCount();
+       bool ok = (now - last_in[SENSOR]  < pdMS_TO_TICKS(30))
+              && (now - last_in[PROCESS] < pdMS_TO_TICKS(150))
+              && (now - last_in[COMMS]   < pdMS_TO_TICKS(5000));
+       if (ok) IWDG->KR = 0xAAAA;     /* reload */
+   }
+   ```
+   A task writes `last_in[...] = xTaskGetTickCount();` only after a pass that did its work, not at the top of its loop: a task that loops on timeouts must not look alive. ✅
+
+6. **Answer and check.** <span data-check="5" data-unit="s" data-tol="0.05" data-label="Comms limit" /> <span data-check="1249" data-tol="0.5" data-label="IWDG reload value (hex is fine)" /> <span data-check="1.333" data-unit="s" data-tol="0.005" data-label="Shortest IWDG timeout" /> <span data-check="2817" data-unit="ms" data-tol="2" data-label="Longest time from a hang to the reset" /> The limit of each task must be longer than the longest legal silence of that task, and the IWDG timeout longer than the supervisor period at the fastest LSI clock. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: How much trace data?
+
+You want to record the deadlock of this lesson with SEGGER SystemView. The firmware produces about 6,000 kernel events a second, 8 bytes each on average. You have a 4 KB buffer in RAM, a J-Link at some sites and only a USB-to-serial adapter at others.
+
+```text title="Exercise 4: data against the link"
+ trace      ███████▌ 48 kB/s
+ 115200 Bd  ██ 11.5 kB/s
+ 921600 Bd  ███████████████ 92 kB/s
+```
+
+**Given:**
+- 6,000 events a second, 8 bytes each
+- Snapshot buffer 4,096 bytes
+- UART at 10 bits a byte: 115200 or 921600 baud
+- For comparison: one 40-character `printf` line at 115200 baud
+
+**Find:** the trace data rate, how long the snapshot buffer lasts, the byte rate of a 115200 baud link, the share of a 921600 baud link the trace needs, and the time of one `printf` line.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Data rate.** $6000 \times 8 = 48{,}000$ bytes a second. ✅
+
+2. **Snapshot.** $4096 / 48{,}000 = 85.3$ ms of history. The deadlock forms after seconds or minutes, so stop the recording on the event itself: trigger a halt when a mutex wait passes 1 s, and the buffer holds the last 85 ms before it, the part that matters. ✅
+
+3. **115200 baud.** $115{,}200 / 10 = 11{,}520$ bytes a second: a quarter of what the trace produces, so streaming over it loses events. ✅
+
+4. **921600 baud.** $92{,}160$ bytes a second; the trace needs $48{,}000 / 92{,}160 = 52.1$ percent of it, and the UART interrupt work itself becomes part of what you measure. Over a J-Link (RTT) the CPU only writes to RAM. ✅
+
+5. **printf.** $40 \times 10 / 115{,}200 = 3.47$ ms for one line, against a few microseconds to record one event: this is why the print makes the bug go away. ✅
+
+6. **Answer and check.** <span data-check="48000" data-unit="B/s" data-tol="1" data-label="Trace data rate" /> <span data-check="85.3" data-unit="ms" data-tol="0.2" data-label="Snapshot length" /> <span data-check="11520" data-unit="B/s" data-tol="1" data-label="115200 baud link" /> <span data-check="52.1" data-unit="%" data-tol="0.2" data-label="Share of a 921600 baud link" /> <span data-check="3.47" data-unit="ms" data-tol="0.02" data-label="One printf line" /> Fewer events help most: record only task switches and mutex events while you hunt this bug. ✅
+
+</Steps>
+
+</details>
 
 :::tip[Next Lesson]
 In [Zephyr RTOS Introduction](/education/rtos-programming/zephyr-rtos-introduction/), you will meet Zephyr, an RTOS hosted by the Linux Foundation. You will rebuild a FreeRTOS application on Zephyr, compare its threads with FreeRTOS tasks, and see how Zephyr describes the hardware (devicetree) and selects features (Kconfig) outside your C code.
