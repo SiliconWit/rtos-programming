@@ -1083,28 +1083,202 @@ idf.py build
 idf.py -p /dev/ttyUSB0 flash monitor
 ```
 
-## Experiments
+## Exercises
 
 <InArticleAd />
 
 
-<CardGrid>
-<Card title="Experiment 1: Increase Sensor Load" icon="rocket">
-Change the sensor task busy loop from 800 us to 1500 us, then to 3000 us. Watch the jitter statistics for the 1 ms and 5 ms tasks. They should not change, because both tasks preempt the sensor task. What changes is the sensor task itself: calculate how often it now completes one run and what fraction of the CPU it uses at each load.
-</Card>
+The exercises use one machine: the controller of a brushless motor drive on a conveyor, built on FreeRTOS with a 1 ms tick and preemptive fixed priorities. Its periodic tasks are given below with their measured worst-case execution times (WCET, margin already added). A task's deadline is its period unless an exercise says otherwise.
 
-<Card title="Experiment 2: Add a Fourth Periodic Task" icon="rocket">
-Create a new task that toggles PA2 every 10 ms at priority 2. Rerun the measurement and verify that the 1 ms task (priority 3) is still unaffected. Check whether the 5 ms and 10 ms tasks (both at priority 2) experience time-slicing effects when they share a priority level.
-</Card>
+| Task | Job | Period $T$ | WCET $C$ |
+|------|-----|-----------|----------|
+| Current | Read phase currents, check the limit | 1 ms | 0.15 ms |
+| Speed | Speed PID, new PWM duty | 5 ms | 0.90 ms |
+| Interlock | Guard door and emergency stop checks | 10 ms | 1.20 ms |
+| Telemetry | Status frame on the CAN bus | 20 ms | 3.00 ms |
 
-<Card title="Experiment 3: Bare-Metal vs. RTOS Side-by-Side" icon="rocket">
-Flash the bare-metal jitter program first, capture 10 seconds of data, and record the min/max/mean period. Then flash the FreeRTOS version with the same sensor load and capture another 10 seconds. Plot both datasets in a spreadsheet and compare the spread of the periods.
-</Card>
+### Exercise 1: Will the drive tasks fit?
 
-<Card title="Experiment 4: Disable Preemption" icon="rocket">
-In `FreeRTOSConfig.h`, set `configUSE_PREEMPTION` to 0 and rebuild. This gives cooperative scheduling: a task keeps the CPU until it calls `vTaskDelay` or `vTaskDelayUntil`. The jitter of the 1 ms task grows, because the task can no longer preempt the sensor task in the middle of its work. Re-enable preemption when done.
-</Card>
-</CardGrid>
+Before you write any code, check the four tasks with the rate-monotonic utilization test: the shortest period gets the highest priority.
+
+```text title="Exercise 1: CPU time of the four tasks"
+ 0%       25%       50%       75%     100%
+ ├────────┼─────────┼─────────┼───────┤
+ ████████████████████████░░░░░░░░░░░░░░
+ used 60 %                │ bound 75.7 %
+```
+
+**Given:**
+- The four tasks in the table, rate-monotonic priorities: Current highest, Telemetry lowest
+- Utilization bound for $N$ tasks: $N(2^{1/N} - 1)$
+
+**Find:** the utilization of each task, the total utilization, the bound for four tasks, and whether the test passes.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Each task.** $U_i = C_i / T_i$: Current $0.15 / 1 = 0.150$, Speed $0.90 / 5 = 0.180$, Interlock $1.20 / 10 = 0.120$, Telemetry $3.00 / 20 = 0.150$. ✅
+
+2. **Total.** $U = 0.150 + 0.180 + 0.120 + 0.150 = 0.600$: the four tasks need 60 percent of the CPU. ✅
+
+3. **Bound.** $4 \times (2^{1/4} - 1) = 0.7568$, so 75.7 percent. ✅
+
+4. **Verdict.** $0.600 \leq 0.757$: the test passes, and every task meets its deadline with rate-monotonic priorities. The spare room under the bound is $0.757 - 0.600 = 0.157$ of the CPU. ✅
+
+5. **Answer and check.** <span data-check="0.6" data-tol="0.005" data-label="Total utilization" /> <span data-check="0.7568" data-tol="0.002" data-label="Bound for four tasks" /> The remaining 40 percent is not all usable: above 75.7 percent the simple test can no longer give a guarantee, and you need the exact check of the next exercise. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: Add an SD card logger
+
+The customer wants a log of speed and current on an SD card. The logger task runs every 50 ms and needs up to 12 ms, because a card write can stall. It gets the lowest priority.
+
+```text title="Exercise 2: the logger from the critical instant"
+    0       10      20      30      40    50
+    ├───────┼───────┼───────┼───────┼──────┤
+ HP ███████ ███ █ █ ███████ ███ █ █ ███████
+Log      ░░░  ░░░░░░     ░░░  ░░ 34.35
+```
+
+**Given:**
+- The four tasks of the table plus Logger: $T = 50$ ms, $C = 12$ ms, lowest priority
+- Utilization bound for 5 tasks: $5(2^{1/5} - 1)$
+- Response time analysis: $R^{(k+1)} = C_i + \sum_{j \in hp(i)} \lceil R^{(k)} / T_j \rceil C_j$, started at $R^{(0)} = C_i$ and repeated until the value stops changing
+
+**Find:** the new total utilization and the bound, the worst-case response time of the logger by iteration, and the largest WCET the logger may have before it misses its 50 ms deadline.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Utilization test.** $U = 0.600 + 12 / 50 = 0.840$. The bound for 5 tasks is $5 \times (2^{1/5} - 1) = 0.7435$. $0.840 > 0.744$, so the simple test fails. It cannot say "unsafe", only "not proven". ✅
+
+2. **Response times of the faster tasks.** Current: 0.15 ms. Speed: $0.90 \to 1.05 \to 1.20 \to 1.20$ ms. Interlock: $1.20 \to 2.40 \to 2.55 \to 2.55$ ms. Telemetry: $3.00 \to 5.55 \to 6.90 \to 7.05 \to 7.20 \to 7.20$ ms. All are inside their periods. ✅
+
+3. **Logger, iterated.** Each pass adds the work of the four faster tasks released inside the current window:
+
+   ```python
+   import math
+   hp = [(0.15, 1), (0.90, 5), (1.20, 10), (3.00, 20)]   # (C, T) in ms
+   C, R = 12.0, 12.0
+   while True:
+       new = C + sum(math.ceil(R / T) * c for c, T in hp)
+       print(round(new, 2))          # 21.9 29.4 31.5 33.9 34.2 34.35 34.35
+       if abs(new - R) < 1e-9: break
+       R = new
+   ```
+   The value settles at $R = 34.35$ ms, inside the 50 ms deadline. ✅
+
+4. **Largest logger WCET.** Repeat the analysis with larger $C$ and keep the largest value whose $R$ stays at or below 50 ms: $C_{max} = 18.5$ ms. With it, $U = 0.600 + 18.5 / 50 = 0.970$, far above the bound, and still every deadline holds. ✅
+
+5. **Answer and check.** <span data-check="0.84" data-tol="0.005" data-label="Total utilization with the logger" /> <span data-check="0.7435" data-tol="0.002" data-label="Bound for five tasks" /> <span data-check="34.35" data-unit="ms" data-tol="0.05" data-label="Worst-case response time of the logger" /> <span data-check="18.5" data-unit="ms" data-tol="0.1" data-label="Largest logger WCET" /> The logger finishes at 34.35 ms in the simulated timeline from the moment all five tasks start together, the same number: the analysis and the schedule agree. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: The interlock must answer in 2 ms
+
+A safety review adds a rule: the interlock task must finish within 2 ms of its release, though it still runs only every 10 ms. Its deadline is now shorter than its period. One engineer wants to give the interlock the highest priority "because it is the most important task".
+
+```text title="Exercise 3: the first 3 ms, rate-monotonic"
+ time   0        1        2        3 ms
+        ├────────┼────────┼────────┤
+ Cur    █        █        █
+ Spd     ████████ ▌
+ Ilk              ████████ ███ ▲ 2.55
+```
+
+**Given:**
+- The four tasks of the table plus the logger of the previous exercise
+- Interlock deadline $D = 2$ ms; every other deadline equals its period
+- Three priority orders: rate-monotonic (by period), "importance" (Interlock first, then by period), and deadline-monotonic (by deadline: Current, Interlock, Speed, Telemetry, Logger)
+
+**Find:** the interlock response time under rate-monotonic priorities, the current task's response time when the interlock goes first, and the interlock and speed response times under deadline-monotonic priorities.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Rate-monotonic.** The interlock waits for Current and Speed: $R = 2.55$ ms (from the previous exercise). $2.55 > 2$: it misses the new deadline. ✅
+
+2. **Interlock first.** The current task is released at 0 with the interlock: $R = 0.15 + 1.20 = 1.35$ ms, over its 1 ms period. The current check misses a deadline every time the two start together, and a current limit that is checked late can let a fault current flow for longer. ✅
+
+3. **Deadline-monotonic, interlock.** Only Current is above it: $1.20 \to 1.20 + 2 \times 0.15 = 1.50 \to 1.50$ ms. $1.50 \leq 2$: met. ✅
+
+4. **Deadline-monotonic, speed.** Current and Interlock are above it: $0.90 \to 2.25 \to 2.55 \to 2.55$ ms, inside its 5 ms. Telemetry (7.20 ms) and Logger (34.35 ms) do not change, because the set of tasks above each of them is the same. ✅
+
+5. **Priorities in FreeRTOS.**
+
+   ```c
+   xTaskCreate(vCurrentTask,   "Cur",  256, NULL, 5, NULL);
+   xTaskCreate(vInterlockTask, "Ilk",  256, NULL, 4, NULL);
+   xTaskCreate(vSpeedTask,     "Spd",  256, NULL, 3, NULL);
+   xTaskCreate(vTelemetryTask, "Can",  384, NULL, 2, NULL);
+   xTaskCreate(vLoggerTask,    "Log",  512, NULL, 1, NULL);
+   ```
+   ✅
+
+6. **Answer and check.** <span data-check="2.55" data-unit="ms" data-tol="0.02" data-label="Interlock response, rate-monotonic" /> <span data-check="1.35" data-unit="ms" data-tol="0.02" data-label="Current task response, interlock first" /> <span data-check="1.5" data-unit="ms" data-tol="0.02" data-label="Interlock response, deadline-monotonic" /> <span data-check="2.55" data-unit="ms" data-tol="0.02" data-label="Speed response, deadline-monotonic" /> Priority follows urgency (the deadline), not importance. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: A logger that loses samples
+
+A temperature logger on the same drive records the motor winding every 100 ms. Its task reads the sensor, formats a line and writes it, which takes 3.2 ms, then calls `vTaskDelay(pdMS_TO_TICKS(100))`. After a day the log has far fewer lines than expected.
+
+```text title="Exercise 4: one cycle with vTaskDelay"
+ tick  0   1   2   3   4  ...  103
+       ├───┼───┼───┼───┼── ... ─┤
+ task  ██████████████▌
+       body 3.2 ms   ├─ 100 ticks ─►
+```
+
+**Given:**
+- Tick 1 ms; the task wakes exactly on a tick
+- Task body 3.2 ms, then `vTaskDelay(pdMS_TO_TICKS(100))`
+- `vTaskDelay(n)` wakes the task $n$ ticks after the tick count at the moment of the call
+
+**Find:** the real period, the number of samples in one hour against the 36,000 expected, and the code that keeps the period at 100 ms.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **The call.** The body ends at 3.2 ms, when the tick count is 3. The task wakes at tick $3 + 100 = 103$. ✅
+
+2. **Period.** 103 ms, and every later cycle the same: the delay counts from the end of the work, not from the last wake. ✅
+
+3. **One hour.** $3{,}600{,}000 / 103 = 34{,}951$ samples, so $36{,}000 - 34{,}951 = 1{,}049$ samples are missing, and a timestamp made from "sample number times 100 ms" is 105 s wrong after one hour. ✅
+
+4. **The fix.**
+
+   ```c
+   void vTempLogTask(void *pv)
+   {
+       TickType_t xLastWake = xTaskGetTickCount();
+       for (;;) {
+           vTaskDelayUntil(&xLastWake, pdMS_TO_TICKS(100));
+           log_winding_temperature();      /* 3.2 ms */
+       }
+   }
+   ```
+   `vTaskDelayUntil` wakes at 100, 200, 300 ms whatever the body takes, as long as the body stays under 100 ms. ✅
+
+5. **Answer and check.** <span data-check="103" data-unit="ms" data-tol="0.5" data-label="Real period with vTaskDelay" /> <span data-check="34951" data-tol="1" data-label="Samples in one hour" /> If the body time changed between 2.5 and 3.9 ms, the period would jump between 102 and 103 ms: vTaskDelay adds the whole ticks of the body to the delay. ✅
+
+</Steps>
+
+</details>
 
 <RtosProgrammingComments />
 
