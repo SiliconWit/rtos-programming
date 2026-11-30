@@ -1051,28 +1051,206 @@ The right RTOS depends on the limits of your project.
 
 What you learn on one carries over to the other: threads, priorities, semaphores, mutexes, and queues are nearly the same in both.
 
-## Experiments
+## Exercises
 
 <InArticleAd />
 
 
-<CardGrid>
-<Card title="Experiment 1: Port the Sensor Pipeline" icon="pencil">
-Take the multi-stage sensor pipeline that you built with FreeRTOS queues and rewrite it using Zephyr's `k_msgq`. Create a producer thread that reads a simulated sensor value, a processing thread that filters it, and a display thread that prints the result. Define the queues with `K_MSGQ_DEFINE` and compare the code with the FreeRTOS version.
-</Card>
+The exercises port FreeRTOS firmware to Zephyr on the STM32 Blue Pill (20 KB of RAM, 20,480 bytes, a 32-bit Cortex-M3). Remember the two traps: Zephyr stack sizes are in bytes, and a lower Zephyr priority number is more urgent.
 
-<Card title="Experiment 2: Enable the Zephyr Shell" icon="pencil">
-Add `CONFIG_SHELL=y` and `CONFIG_SHELL_BACKEND_SERIAL=y` to `prj.conf`. The Zephyr shell gives you an interactive command line over UART at runtime. Register a custom shell command that prints the current traffic light state.
-</Card>
+### Exercise 1: Port the motor drive tasks
 
-<Card title="Experiment 3: Use the Zephyr Logging Subsystem" icon="pencil">
-Replace all `printk` calls with the Zephyr LOG module. Add `#include <zephyr/logging/log.h>` and use `LOG_MODULE_REGISTER(traffic, LOG_LEVEL_INF)` at the top of `main.c`. Replace `printk` with `LOG_INF()`, `LOG_WRN()`, and `LOG_ERR()`. This adds timestamps, log levels, and a filter for each module.
-</Card>
+The conveyor drive from the lesson on real-time concepts runs five FreeRTOS tasks. You move it to Zephyr with `K_THREAD_DEFINE` and keep the same order of urgency.
 
-<Card title="Experiment 4: Build for a Different Board" icon="pencil">
-Pick a board you have available (nRF52840 DK, Nucleo F401RE, or any Zephyr-supported board) and create a new overlay file with the correct GPIO pins for that board. Build and flash without changing a line of C code.
-</Card>
-</CardGrid>
+```text title="Exercise 1: FreeRTOS to Zephyr"
+ task       FreeRTOS      Zephyr
+            prio  words   prio  bytes
+ Current     5    256      ?     ?
+ Interlock   4    256      ?     ?
+ Speed       3    256      ?     ?
+ Telemetry   2    384      ?     ?
+ Logger      1    512      ?     ?
+```
+
+**Given:**
+- FreeRTOS priorities and stack sizes in the sketch; a word is 4 bytes
+- Zephyr preemptive priorities from 0 (most urgent) upward; map FreeRTOS $p$ to Zephyr $5 - p$
+- From the build report: kernel, drivers and console 5,100 B of RAM; interrupt stack 2,048 B; main thread 1,024 B; idle thread 320 B; log buffer 1,024 B
+
+**Find:** the Zephyr priority and stack size of each thread, the total of the five stacks, the RAM left, and what happens to the current task if the FreeRTOS numbers are copied unchanged.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Priorities.** Current $5 - 5 = 0$, Interlock 1, Speed 2, Telemetry 3, Logger 4. ✅
+
+2. **Stacks.** $256 \times 4 = 1{,}024$ B for the first three, $384 \times 4 = 1{,}536$ B, $512 \times 4 = 2{,}048$ B. Total $3 \times 1024 + 1536 + 2048 = 6{,}656$ B. ✅
+
+3. **In code.**
+
+   ```c
+   K_THREAD_DEFINE(cur_tid, 1024, current_entry,   NULL, NULL, NULL, 0, 0, 0);
+   K_THREAD_DEFINE(ilk_tid, 1024, interlock_entry, NULL, NULL, NULL, 1, 0, 0);
+   K_THREAD_DEFINE(spd_tid, 1024, speed_entry,     NULL, NULL, NULL, 2, 0, 0);
+   K_THREAD_DEFINE(can_tid, 1536, telemetry_entry, NULL, NULL, NULL, 3, 0, 0);
+   K_THREAD_DEFINE(log_tid, 2048, logger_entry,    NULL, NULL, NULL, 4, 0, 0);
+   ```
+   ✅
+
+4. **RAM.** Other users: $5100 + 2048 + 1024 + 320 + 1024 = 9{,}516$ B. Left: $20{,}480 - 6{,}656 - 9{,}516 = 4{,}308$ B. ✅
+
+5. **Numbers copied unchanged.** The logger (FreeRTOS 1) becomes the most urgent thread and the current check (FreeRTOS 5) the least. The current check then waits for 12 ms of logger work and more, against a 1 ms period: it misses its deadline every time they meet, and the build gives no warning. ✅
+
+6. **Answer and check.** <span data-check="0" data-tol="0.5" data-label="Zephyr priority of the current task" /> <span data-check="6656" data-unit="B" data-tol="0.5" data-label="Total of the five stacks" /> <span data-check="4308" data-unit="B" data-tol="1" data-label="RAM left" /> Set `CONFIG_THREAD_STACK_INFO=y` and read each thread's unused stack with the shell command `kernel stacks` before you trust these sizes on Zephyr: its own calls use different amounts of stack. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: A message queue and its padding
+
+The sensor pipeline moves to Zephyr with `k_msgq`. The first version of the sample has a 64-bit microsecond timestamp. `K_MSGQ_DEFINE(name, size, count, align)` reserves `size` × `count` bytes, and `size` must be a multiple of `align`.
+
+```text title="Exercise 2: the two layouts"
+ byte  0       8   10      16
+       ┌───────┬───┬───────┐
+ v1    │ t_us  │raw│ (pad) │
+       └───────┴───┴───────┘
+       ┌───┬─┬─┐
+ v2    │t  │r│c│ 8 bytes
+       └───┴─┴─┘
+```
+
+**Given:**
+- v1: `struct { int64_t t_us; uint16_t raw; }`; on Cortex-M an `int64_t` is aligned to 8 bytes
+- v2: `struct { uint32_t t_ms; uint16_t raw; uint16_t ch; }`
+- 16 messages in the queue
+
+**Find:** the size of v1 and its buffer, the alignment argument for v1, and the size and buffer of v2.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **v1 size.** 8 bytes of timestamp and 2 of `raw`: 10, padded to the next multiple of 8 so that an array of them keeps each `t_us` aligned: 16 bytes, 6 of them padding. ✅
+
+2. **v1 buffer.** $16 \times 16 = 256$ B, and the alignment argument is 8:
+
+   ```c
+   struct sample_v1 { int64_t t_us; uint16_t raw; };
+   K_MSGQ_DEFINE(raw_q, sizeof(struct sample_v1), 16, 8);
+   ```
+   ✅
+
+3. **v2.** $4 + 2 + 2 = 8$ bytes with no padding, and it carries the channel too. Buffer $16 \times 8 = 128$ B, alignment 4. A 32-bit millisecond count wraps after 49.7 days, which is long enough when the reader only takes differences of nearby times. ✅
+
+4. **Answer and check.** <span data-check="16" data-unit="B" data-tol="0.5" data-label="Size of v1" /> <span data-check="256" data-unit="B" data-tol="0.5" data-label="Buffer of v1" /> <span data-check="8" data-unit="B" data-tol="0.5" data-label="Size of v2" /> <span data-check="128" data-unit="B" data-tol="0.5" data-label="Buffer of v2" /> Order the fields from the largest to the smallest and padding mostly disappears; `sizeof` is the only number to trust. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: GPIO flags in the devicetree
+
+The devicetree flags of a pin are bits of one number. A board for a cold-room monitor has three new inputs and outputs, and you read the generated header to check them.
+
+```text title="Exercise 3: the flag bits"
+ bit   5    4    2    1    0
+     ┌────┬────┬────┬────┬────┐
+     │PDN │PUP │ OD │ SE │LOW │
+     └────┴────┴────┴────┴────┘
+```
+
+**Given:**
+- `GPIO_ACTIVE_LOW` bit 0, `GPIO_SINGLE_ENDED` bit 1, `GPIO_LINE_OPEN_DRAIN` bit 2, `GPIO_PULL_UP` bit 4, `GPIO_PULL_DOWN` bit 5; `GPIO_ACTIVE_HIGH` is 0
+- `GPIO_OPEN_DRAIN` is `GPIO_SINGLE_ENDED | GPIO_LINE_OPEN_DRAIN`
+- (a) a door button wired like the buttons of this lesson's overlay: `(GPIO_PULL_UP | GPIO_ACTIVE_LOW)`
+- (b) a float switch that closes to 3.3 V: `(GPIO_PULL_DOWN | GPIO_ACTIVE_HIGH)`
+- (c) an alarm lamp driven through an open-drain line, on when low: `(GPIO_OPEN_DRAIN | GPIO_ACTIVE_LOW)`
+
+**Find:** the flag value of (a), (b) and (c).
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **(a).** $2^4 + 2^0 = 16 + 1 = 17$ = 0x11. ✅
+
+2. **(b).** $2^5 + 0 = 32$ = 0x20. ✅
+
+3. **(c).** Open drain is $2^1 + 2^2 = 6$; with active low, $6 + 1 = 7$ = 0x7. ✅
+
+4. **In the overlay and the code.**
+
+   ```c
+   float_sw: float_sw {
+       gpios = <&gpiob 5 (GPIO_PULL_DOWN | GPIO_ACTIVE_HIGH)>;
+   };
+   ```
+   ```c
+   static const struct gpio_dt_spec fsw = GPIO_DT_SPEC_GET(DT_NODELABEL(float_sw), gpios);
+   /* fsw.dt_flags is 0x20 */
+   ```
+   Because the active level is in the flags, `gpio_pin_get_dt()` returns 1 for "closed" on every board, whichever way the switch is wired. ✅
+
+5. **Answer and check.** <span data-check="17" data-tol="0.5" data-label="Flags of (a) (hex is fine)" /> <span data-check="32" data-tol="0.5" data-label="Flags of (b) (hex is fine)" /> <span data-check="7" data-tol="0.5" data-label="Flags of (c) (hex is fine)" /> A wrong flag compiles without a warning: check the value in the generated `devicetree_generated.h` when a pin reads the opposite of what you expect. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: Sleeps on a 100 Hz tick
+
+A small Zephyr board runs its kernel clock at `CONFIG_SYS_CLOCK_TICKS_PER_SEC=100`. The ported pump controller still has the delays of the tasks lesson: 1 ms, 25 ms and 150 ms. Zephyr rounds a millisecond timeout up to whole ticks and always sleeps at least that long.
+
+```text title="Exercise 4: k_msleep(25) at 100 Hz"
+ tick   0    10   20   30   40 ms
+        ├────┼────┼────┼────┤
+ call   ▲
+ wake                  ▲ to ▲
+```
+
+**Given:**
+- 100 ticks a second; `k_msleep(ms)` uses $\lceil ms \times 100 / 1000 \rceil$ ticks
+- The real sleep is at least $n$ and less than $n + 1$ tick periods
+- FreeRTOS at the same rate truncated to $\lfloor ms \times 100 / 1000 \rfloor$ ticks and slept between $n - 1$ and $n$ periods
+
+**Find:** the ticks and the shortest and longest sleep for `k_msleep(25)`, the ticks for `k_msleep(1)`, and the longest sleep for `k_msleep(25)` at 10,000 ticks a second.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **25 ms.** $\lceil 2.5 \rceil = 3$ ticks: between 30 and 40 ms. FreeRTOS gave 2 ticks, 10 to 20 ms: Zephyr errs late, FreeRTOS errs early. ✅
+
+2. **1 ms.** $\lceil 0.1 \rceil = 1$ tick: 10 to 20 ms, not 0 as on FreeRTOS. ✅
+
+3. **150 ms.** 15 ticks: 150 to 160 ms. ✅
+
+4. **At 10,000 ticks a second.** 25 ms is 250 ticks of 0.1 ms: 25.0 to 25.1 ms. This is why many Zephyr boards use 10 kHz with the tickless kernel. ✅
+
+5. **A steady period.** As with `vTaskDelayUntil`, sleep to an absolute time so the error does not add up:
+
+   ```c
+   int64_t next = k_uptime_ticks();
+   for (;;) {
+       next += k_ms_to_ticks_ceil64(25);
+       k_sleep(K_TIMEOUT_ABS_TICKS(next));
+       pump_step();
+   }
+   ```
+   ✅
+
+6. **Answer and check.** <span data-check="3" data-unit="ticks" data-tol="0.5" data-label="Ticks for k_msleep(25)" /> <span data-check="30" data-unit="ms" data-tol="0.5" data-label="Shortest sleep for k_msleep(25)" /> <span data-check="40" data-unit="ms" data-tol="0.5" data-label="Longest sleep for k_msleep(25)" /> <span data-check="1" data-unit="ticks" data-tol="0.5" data-label="Ticks for k_msleep(1)" /> <span data-check="25.1" data-unit="ms" data-tol="0.02" data-label="Longest sleep at 10,000 ticks a second" /> The same source line gives a different delay on each RTOS: port timing code with the tick rate in view. ✅
+
+</Steps>
+
+</details>
 
 <RtosProgrammingComments />
 
