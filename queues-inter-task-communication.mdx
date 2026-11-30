@@ -1130,28 +1130,210 @@ board = esp32dev
 framework = espidf
 ```
 
-## Experiments
+## Exercises
 
 <InArticleAd />
 
 
-<CardGrid>
-  <Card title="Add a Second Sensor" icon="star">
-    Wire a second potentiometer to another ADC channel (PA1 on STM32, GPIO35 on ESP32). Create a second producer task and a second raw queue. Have the filter task pull from both queues and compute independent averages. Display both values as side-by-side bars on the OLED.
-  </Card>
+The exercises use FreeRTOS on a 32-bit Cortex-M with a 1 ms tick. A queue item is copied in and out, so its size is the `sizeof` of the item type, padding included. One switch into a task and back out costs 16 µs in total.
 
-  <Card title="Implement Queue Peek" icon="rocket">
-    Modify the display task to use `xQueuePeek` instead of `xQueueReceive` so it reads the latest filtered value without removing it. Then add a second consumer task that logs data to serial using `xQueueReceive`. Verify that both consumers see the data.
-  </Card>
+### Exercise 1: A queue that survives an SD card stall
 
-  <Card title="Stream Buffer for Serial Logging" icon="setting">
-    Replace the direct `uart_send_string` calls in the display task with writes to a stream buffer. Create a dedicated logging task that drains the stream buffer and sends data over UART. This decouples display rendering from serial I/O, preventing UART blocking from slowing down the display.
-  </Card>
+A vibration logger on a pump reads an ADXL345 every 5 ms and queues each sample for a writer task that saves it to an SD card. The writer normally keeps up, but now and then the card stops for up to 250 ms while it erases a block.
 
-  <Card title="Measure Queue Latency" icon="open-book">
-    Timestamp each sample in the producer using `xTaskGetTickCount` and compare it to the tick count when the display task receives it. Log the latency in milliseconds. Vary the queue depth and filter window size, then observe how each parameter affects end-to-end latency.
-  </Card>
-</CardGrid>
+```text title="Exercise 1: queue fill during one stall"
+ items
+  50 ┤        ╱╲
+     │      ╱   ╲
+     │    ╱      ╲
+   0 ┼──╱─────────╲───
+     0  50  ...  300 362 ms
+```
+
+**Given:**
+- Producer: one sample every 5 ms; item `struct { uint32_t t_ms; int16_t x, y, z; }`
+- Longest card stall 250 ms; after a stall the writer saves one item per 1 ms
+- Margin on the depth: 25 percent, then round up to a power of two
+
+**Find:** the item size, the queue depth, the RAM for the queue storage, and how long the queue takes to empty after the longest stall.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Item size.** $4 + 3 \times 2 = 10$ bytes of fields, padded to a multiple of 4 (the alignment of `uint32_t`): `sizeof` is 12 bytes. ✅
+
+2. **Depth.** During 250 ms the producer adds $250 / 5 = 50$ items. With 25 percent margin, 62.5; the next power of two is 64. ✅
+
+3. **Storage.** $64 \times 12 = 768$ bytes, plus the queue's own control block. ✅
+
+4. **Emptying.** The writer takes 1,000 items a second while the producer still adds 200: the queue falls by 800 items a second, so 50 items take $50 / 800 = 62.5$ ms. ✅
+
+5. **In code.**
+
+   ```c
+   typedef struct { uint32_t t_ms; int16_t x, y, z; } sample_t;
+   xSampleQ = xQueueCreate(64, sizeof(sample_t));
+
+   /* producer: never block, count a loss if the queue is full */
+   if (xQueueSend(xSampleQ, &s, 0) != pdPASS) lost++;
+   ```
+   ✅
+
+6. **Answer and check.** <span data-check="12" data-unit="B" data-tol="0.5" data-label="Item size" /> <span data-check="64" data-unit="items" data-tol="0.5" data-label="Queue depth" /> <span data-check="768" data-unit="B" data-tol="0.5" data-label="Queue storage" /> <span data-check="62.5" data-unit="ms" data-label="Time to empty after a stall" /> A second stall that begins within 62.5 ms of the first starts from a part-full queue; the `lost` counter tells you if that ever happens. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: A filter that cannot keep up
+
+In the sensor pipeline, a new filter with a longer window needs 12.5 ms for each sample. The producer still sends every 10 ms into the raw queue of depth 16, with a block time of 0.
+
+```text title="Exercise 2: raw queue fill"
+ items
+  16 ┤          ┌────────
+     │       ╱  │ full: losses
+     │    ╱
+   0 ┼─╱───────────────
+     0         0.8 s
+```
+
+**Given:**
+- Producer: 100 samples a second; filter: 12.5 ms a sample, it never waits for anything else
+- Raw queue depth 16; `xQueueSend(..., 0)` drops the sample when the queue is full
+- A running-sum filter does the same work in 0.4 ms a sample
+
+**Find:** the rate at which the queue fills, the time until it is full, the samples lost each second after that, and the CPU share of the running-sum filter.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Service rate.** $1 / 12.5\ \text{ms} = 80$ samples a second. ✅
+
+2. **Fill rate.** $100 - 80 = 20$ items a second more go in than come out. ✅
+
+3. **Full.** $16 / 20 = 0.8$ s after the start. A deeper queue only moves this moment: 160 items would last 8 s. ✅
+
+4. **Losses.** From then on the queue stays full and 20 samples a second are dropped, one in five. ✅
+
+5. **The real fix.** Keep the sum of the window and update it with one add and one subtract:
+
+   ```c
+   sum += raw - window[idx];
+   window[idx] = raw;
+   idx = (idx + 1) % WINDOW;
+   filtered = sum / WINDOW;
+   ```
+   At 0.4 ms a sample: $100 \times 0.4 = 40$ ms of CPU a second, 4 percent, and the queue stays near empty. ✅
+
+6. **Answer and check.** <span data-check="20" data-unit="items/s" data-tol="0.5" data-label="Fill rate" /> <span data-check="0.8" data-unit="s" data-tol="0.02" data-label="Time until full" /> <span data-check="20" data-unit="samples/s" data-tol="0.5" data-label="Samples lost" /> <span data-check="4" data-unit="%" data-tol="0.1" data-label="CPU of the running-sum filter" /> A queue covers a short difference in speed, never a lasting one. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: Event bits for sensor fusion
+
+The navigation task of a warehouse robot fuses four sensors. It may compute a new position only when all four have new data. Each sensor task sets one bit of an event group.
+
+```text title="Exercise 3: the event bits"
+ bit   7   6   5   4   3   2   1   0
+     ┌───┬───┬───┬───┬───┬───┬───┬───┐
+     │GPS│   │   │LID│   │   │ENC│IMU│
+     └───┴───┴───┴───┴───┴───┴───┴───┘
+```
+
+**Given:**
+- IMU bit 0, wheel encoders bit 1, lidar bit 4, GNSS (GPS) bit 7
+- The task waits for all four bits, clears them on exit, and stops waiting after 100 ms
+- After one timeout, `xEventGroupWaitBits()` returns 0x13
+- On a 32-bit port with `configUSE_16_BIT_TICKS` 0, an event group has 24 bits for the application
+
+**Find:** the mask of all four bits, which sensor was missing after the timeout, and the largest mask the event group can hold.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Mask.** $2^0 + 2^1 + 2^4 + 2^7 = 1 + 2 + 16 + 128 = 147$ = 0x93. ✅
+
+2. **The wait.**
+
+   ```c
+   #define EV_IMU  (1u << 0)
+   #define EV_ENC  (1u << 1)
+   #define EV_LID  (1u << 4)
+   #define EV_GPS  (1u << 7)
+   #define EV_ALL  (EV_IMU | EV_ENC | EV_LID | EV_GPS)     /* 0x93 */
+
+   EventBits_t b = xEventGroupWaitBits(xNavEvents, EV_ALL,
+                                       pdTRUE,   /* clear on exit */
+                                       pdTRUE,   /* wait for ALL  */
+                                       pdMS_TO_TICKS(100));
+   if ((b & EV_ALL) != EV_ALL) report_missing(EV_ALL & ~b);
+   ```
+   ✅
+
+3. **The missing sensor.** 0x13 = binary 0001 0011: bits 0, 1 and 4 are set. Missing: `0x93 & ~0x13` = 0x80, bit 7, the GNSS receiver. Indoors, under a steel roof, that is the expected one: fuse without it and mark the position as dead reckoning. ✅
+
+4. **Largest mask.** 24 bits: $2^{24} - 1 = 16{,}777{,}215$ = 0x00FFFFFF. The top 8 bits belong to the kernel. ✅
+
+5. **Answer and check.** <span data-check="147" data-tol="0.5" data-label="Mask of all four bits (hex is fine)" /> <span data-check="128" data-tol="0.5" data-label="Missing bit after the timeout (hex is fine)" /> <span data-check="16777215" data-tol="0.5" data-label="Largest mask (hex is fine)" /> When the wait times out, the bits that did arrive are not cleared; clear them yourself or the next pass starts with old data. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: A stream buffer for a GNSS receiver
+
+A fleet tracker reads a GNSS receiver at 9600 baud. At its 5 Hz update rate the receiver keeps the line almost full. The UART interrupt routine writes each byte into a stream buffer, and a parser task reads it. You must choose the trigger level.
+
+```text title="Exercise 4: bytes in the buffer, trigger 64"
+ bytes
+  64 ┤   ╱│   ╱│   ╱│
+     │  ╱ │  ╱ │  ╱ │
+   0 ┼─╱──┴─╱──┴─╱──┴──
+     0   67  133  200 ms
+```
+
+**Given:**
+- 9600 baud, 10 bits for each byte (start, 8 data, stop); the line is full
+- One wake of the parser costs 16 µs of switching
+- Trigger levels to compare: 1 and 64 bytes
+- The parser may be busy for up to 30 ms with one sentence
+
+**Find:** the bytes per second, the wakes per second and the CPU share of switching for each trigger, the longest time a byte can wait with trigger 64, and the buffer size.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Byte rate.** $9600 / 10 = 960$ bytes a second, one every 1.04 ms. ✅
+
+2. **Trigger 1.** The parser wakes for every byte: 960 wakes, $960 \times 16$ µs = 15.4 ms a second, 1.5 percent of the CPU for switching alone. ✅
+
+3. **Trigger 64.** $960 / 64 = 15$ wakes a second, 0.024 percent. ✅
+
+4. **Waiting time.** With trigger 64, the first byte of a group waits for 63 more: $63 / 960 = 65.6$ ms. A sentence that ends early stays in the buffer until the group is full, so give the receive call a block time, here 20 ms, after which the parser takes what is there:
+
+   ```c
+   n = xStreamBufferReceive(xGnssStream, buf, sizeof buf, pdMS_TO_TICKS(20));
+   ```
+   ✅
+
+5. **Size.** The trigger, plus the bytes that arrive while the parser is busy: $64 + 30 \times 0.96 = 92.8$, so 128 bytes. ✅
+
+6. **Answer and check.** <span data-check="960" data-unit="B/s" data-tol="0.5" data-label="Byte rate" /> <span data-check="1.5" data-unit="%" data-tol="0.1" data-label="Switching CPU, trigger 1" /> <span data-check="15" data-unit="wakes/s" data-tol="0.5" data-label="Wakes, trigger 64" /> <span data-check="65.6" data-unit="ms" data-tol="0.2" data-label="Longest wait, trigger 64" /> The 20 ms block time caps the wait of a short sentence, for a few extra wakes a second. ✅
+
+</Steps>
+
+</details>
 
 :::tip[Next Lesson]
 A queue passes data, but it does not help when several tasks must share one resource such as the I2C bus. [Semaphores, mutexes, and synchronization](/education/rtos-programming/semaphores-mutexes-synchronization) covers that case: binary and counting semaphores, mutexes with priority inheritance, and two faults that you will cause on purpose, priority inversion and deadlock.
