@@ -401,6 +401,8 @@ if (xSemaphoreTake(xI2CMutex, pdMS_TO_TICKS(200)) == pdTRUE)
 }
 ```
 
+Before it tries again, a task that timed out must wait for a time that differs from the other task's, for example `vTaskDelay(pdMS_TO_TICKS(20))` in one task and no wait in the other. Without it, two tasks of the same priority with equal timeouts time out on the same tick, give back their first mutex, take it again together and collide for ever: a livelock, in which both tasks run and neither makes progress.
+
 **3. Hold a lock for the shortest time.** Read the sensor data while you hold the mutex, and do the calculation and formatting after you release it. A lock that is held for less time blocks other tasks less often.
 
 **4. Use a single mutex when possible.** If both resources are always used together, protect them with one mutex. With no second lock, no circle can form.
@@ -1346,28 +1348,186 @@ build_flags =
 
 Key build flags: `configUSE_MUTEXES` must be set to 1 to enable mutex support and priority inheritance. Without it, `xSemaphoreCreateMutex()` is not available and the project will not compile. Similarly, `configUSE_COUNTING_SEMAPHORES` enables counting semaphore support.
 
-## Experiments
+## Exercises
 
 <InArticleAd />
 
 
-<CardGrid>
-<Card title="Recursive Mutex" icon="puzzle">
-Replace `xSemaphoreCreateMutex()` with `xSemaphoreCreateRecursiveMutex()`. A recursive mutex allows the same task to take it multiple times without deadlocking on itself. Call `xSemaphoreTakeRecursive()` in a function that reads multiple BME280 registers in sequence, where each sub-function also acquires the mutex. Count how many times you take it and verify you give it the same number of times.
-</Card>
+The exercises use FreeRTOS on an STM32 with a 1 ms tick and preemptive priorities (a higher number is more urgent). Times are worst cases measured on the bench.
 
-<Card title="Try-Lock Pattern" icon="puzzle">
-Use `xSemaphoreTake()` with a zero timeout to implement a try-lock. If the mutex is not immediately available, skip the reading and try again next cycle instead of blocking. Print a message each time the try-lock fails. Measure how often each task skips a reading under heavy contention.
-</Card>
+### Exercise 1: A pressure check held up by a logger
 
-<Card title="Watchdog Deadlock Detector" icon="puzzle">
-Add a fourth task at the lowest priority that increments a counter every second and prints a heartbeat. If the heartbeat stops appearing in serial output, you know the system is deadlocked or starved. Extend this by having each sensor task write its last-alive tick to a shared array, and have the watchdog task check whether any task has not updated in more than 5 seconds.
-</Card>
+A booster pump station has three tasks. The pressure safety check (priority 3) runs every 20 ms and must finish within its period. The data logger (priority 1) writes a page to an I2C EEPROM and holds the I2C lock for 4 ms. The network task (priority 2) never uses I2C, but it can run for 30 ms at a time when a large message arrives.
 
-<Card title="Semaphore-Based Pipeline" icon="puzzle">
-Create a three-stage pipeline where binary semaphores signal between stages: a producer task reads the sensor and gives semaphore A, a filter task takes semaphore A and gives semaphore B, and a logger task takes semaphore B and prints the result. Compare its timing with a pipeline built on queues, and note what is lost: a semaphore carries no data.
-</Card>
-</CardGrid>
+```text title="Exercise 1: binary semaphore as the lock"
+ t ms  0  1  1.5          31.5  34.5 36.5
+ Low   ██ wait for CPU ......███
+ High   ▲ blocked .....................██
+ Med      ████████████████████
+```
+
+**Given:**
+- Logger (Low) takes the lock at $t = 0$, with 4 ms of work under the lock
+- Pressure check (High) wakes at $t = 1$ ms and needs the lock; its own work is 2 ms
+- Network task (Medium) wakes at $t = 1.5$ ms and runs for 30 ms
+- Case A: the lock is a binary semaphore; case B: it is a mutex (priority inheritance)
+
+**Find:** the response time of the pressure check (from its wake to its end) in both cases, its blocking time in both cases, and its worst-case response time with a mutex.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Case A, the order.** High blocks at 1 ms. Medium preempts Low at 1.5 ms and runs to 31.5 ms. Low finishes its last 3 ms from 31.5 to 34.5 ms and gives the lock. High runs from 34.5 to 36.5 ms. ✅
+
+2. **Case A, numbers.** Response $36.5 - 1 = 35.5$ ms, over the 20 ms deadline. Blocking $34.5 - 1 = 33.5$ ms, and it grows with every millisecond the network task runs. ✅
+
+3. **Case B, the order.** At 1 ms High blocks on the mutex, and the kernel raises Low to priority 3. Medium wakes at 1.5 ms and cannot preempt. Low ends at 4 ms, drops to priority 1 and gives the mutex. High runs from 4 to 6 ms; Medium runs after it. ✅
+
+4. **Case B, numbers.** Response $6 - 1 = 5$ ms, blocking 3 ms. ✅
+
+5. **Worst case with a mutex.** High can wake just after Low took the mutex, and then waits the whole critical section: $R = 2 + 4 = 6$ ms, whatever Medium does. ✅
+
+6. **The change.**
+
+   ```c
+   xI2CLock = xSemaphoreCreateMutex();      /* was xSemaphoreCreateBinary() */
+   ```
+   ✅
+
+7. **Answer and check.** <span data-check="35.5" data-unit="ms" data-tol="0.1" data-label="Response, binary semaphore" /> <span data-check="33.5" data-unit="ms" data-tol="0.1" data-label="Blocking, binary semaphore" /> <span data-check="5" data-unit="ms" data-tol="0.1" data-label="Response, mutex" /> <span data-check="6" data-unit="ms" data-tol="0.1" data-label="Worst-case response, mutex" /> With inheritance the blocking depends only on the logger's critical section, which you can measure and shorten. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: Response times with a blocking term
+
+A packaging line controller has three periodic tasks. Only the interlock check and the logger use the I2C bus, through one mutex. With priority inheritance, a task can be blocked once, for at most the longest critical section of a lower-priority task that can inherit above it.
+
+**Given:**
+- Interlock: priority 3, $T = 10$ ms, $C = 1$ ms, uses the bus
+- Sensor fusion: priority 2, $T = 20$ ms, $C = 4$ ms, never uses the bus
+- Logger: priority 1, $T = 100$ ms, $C = 15$ ms, holds the bus for up to 3 ms
+- Response time with blocking: $R^{(k+1)} = C_i + B_i + \sum_{j \in hp(i)} \lceil R^{(k)} / T_j \rceil C_j$
+
+**Find:** the blocking term of each task, and the worst-case response time of each task by iteration.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Blocking terms.** Interlock: the logger can hold the bus for 3 ms, so $B = 3$ ms. Sensor fusion: it never uses the bus, but while the logger inherits priority 3 it runs above fusion, so fusion can also wait 3 ms ("push-through" blocking): $B = 3$ ms. Logger: no lower task, $B = 0$. ✅
+
+2. **Interlock.** $R = 1 + 3 = 4$ ms, no task above it. ✅
+
+3. **Fusion.** $R^{(0)} = 4 + 3 = 7$; $R^{(1)} = 7 + \lceil 7/10 \rceil \times 1 = 8$; $R^{(2)} = 7 + \lceil 8/10 \rceil \times 1 = 8$. $R = 8$ ms. ✅
+
+4. **Logger, iterated.**
+
+   ```python
+   import math
+   hp = [(1, 10), (4, 20)]          # (C, T) of the tasks above
+   C, B, R = 15, 0, 15
+   while True:
+       new = C + B + sum(math.ceil(R / T) * c for c, T in hp)
+       print(new)                   # 21 26 26
+       if new == R: break
+       R = new
+   ```
+   $R = 26$ ms, inside 100 ms. ✅
+
+5. **Answer and check.** <span data-check="4" data-unit="ms" data-tol="0.05" data-label="Interlock response time" /> <span data-check="8" data-unit="ms" data-tol="0.05" data-label="Fusion response time" /> <span data-check="26" data-unit="ms" data-tol="0.05" data-label="Logger response time" /> Every task meets its deadline. With a binary semaphore the interlock would have no fixed $B$ at all, and no analysis could give it a response time. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: Semaphore, mutex or counting semaphore?
+
+You review the synchronization in the firmware of an irrigation controller. Each situation needs one FreeRTOS object.
+
+**Given:**
+- (a) The ADC DMA interrupt tells the filter task that a block of samples is ready
+- (b) The logger task and the settings task both write to one SPI flash chip
+- (c) The RS-485 (Modbus) driver has 6 transmit buffers that any task may use
+- (d) A function locks the I2C bus and then calls another function that also locks it
+- (e) A flow meter gives 450 pulses per litre, the pipe carries up to 30 litres a minute, every pulse must be counted, and the counting task can be held up for 50 ms
+
+**Find:** the right object for each, the initial count in (c), and in (e) the pulse rate and the smallest maximum count.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **(a) Signal from an interrupt.** A binary semaphore, given with `xSemaphoreGiveFromISR()`, or a direct task notification, which is faster and needs no object. ✅
+
+2. **(b) One shared device.** A mutex: it has an owner, so it gets priority inheritance. ✅
+
+3. **(c) A pool of 6.** A counting semaphore with maximum 6 and initial count 6: every buffer is free at the start.
+
+   ```c
+   xTxFree = xSemaphoreCreateCounting(6, 6);
+   ```
+   ✅
+
+4. **(d) Locking twice in one task.** A recursive mutex (`xSemaphoreCreateRecursiveMutex()`, `xSemaphoreTakeRecursive()`); an ordinary mutex would deadlock the task on itself. ✅
+
+5. **(e) Counting pulses.** $450 \times 30 / 60 = 225$ pulses a second. A binary semaphore keeps one signal and would lose pulses while the task is busy. In 50 ms, $225 \times 0.05 = 11.25$ pulses can arrive, so a counting semaphore needs a maximum of at least 12. Simpler still: count in the interrupt and let the task read the count. ✅
+
+6. **Answer and check.** <span data-check="6" data-tol="0.5" data-label="Initial count in (c)" /> <span data-check="225" data-unit="pulses/s" data-tol="0.5" data-label="Pulse rate in (e)" /> <span data-check="12" data-tol="0.5" data-label="Smallest maximum count in (e)" /> Semaphores signal and count; a mutex protects. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: Two timeouts that keep colliding
+
+Two tasks on a weighing machine, both at priority 2, use the I2C bus and the display. Task A takes the I2C mutex first, then the display mutex; task B takes them in the other order. Each waits 200 ms for its second mutex; on a timeout it gives back the first one and tries again.
+
+```text title="Exercise 4: no back-off"
+ t ms   0      200      400
+ A      I2C ▲ wait ▲ I2C ▲ wait ▲
+ B      DSP ▲ wait ▲ DSP ▲ wait ▲
+        both time out, both retry
+```
+
+**Given:**
+- At $t = 0$ a task switch falls between the two takes, so each task holds its first mutex and waits for the other
+- Timeouts 200 ms for both; the work with both mutexes takes 5 ms
+- Variant 1: both retry at once; variant 2: A retries at once, B waits 20 ms first; variant 3: both take I2C first, then the display
+
+**Find:** for variant 2, when A and B each finish their work; for variant 3, when the second task finishes.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Variant 1.** At 200 ms both time out on the same tick. Each gives back its first mutex and at once takes it again, before the other task (same priority, no preemption) can use it. The state is the same as at 0 ms: the pair repeats every 200 ms and no work is ever done. This is a livelock: both tasks run, and neither makes progress. ✅
+
+2. **Variant 2, task A.** At 200 ms B gives back the display and sleeps for 20 ms. A takes I2C again and now also gets the display, so it finishes at $200 + 5 = 205$ ms. ✅
+
+3. **Variant 2, task B.** B tries again at 220 ms, finds both mutexes free and finishes at $220 + 5 = 225$ ms. ✅
+
+4. **Variant 3.** The task that takes I2C first is the only one that can wait for the display; the other waits on I2C and holds nothing. The first finishes at 5 ms and gives both back; the second finishes at $5 + 5 = 10$ ms. No timeout is ever reached. ✅
+
+5. **The back-off in code.** Different for each task, so the two never retry on the same tick:
+
+   ```c
+   xSemaphoreGive(xDisplayMutex);                 /* task B gave up */
+   vTaskDelay(pdMS_TO_TICKS(BACKOFF_B_MS));       /* 20 ms; task A uses 0 */
+   ```
+   ✅
+
+6. **Answer and check.** <span data-check="205" data-unit="ms" data-tol="0.5" data-label="Variant 2, A finishes" /> <span data-check="225" data-unit="ms" data-tol="0.5" data-label="Variant 2, B finishes" /> <span data-check="10" data-unit="ms" data-tol="0.5" data-label="Variant 3, second task finishes" /> A timeout finds the fault; one lock order removes it, 215 ms sooner here. ✅
+
+</Steps>
+
+</details>
 
 ## What You Have Learned
 
