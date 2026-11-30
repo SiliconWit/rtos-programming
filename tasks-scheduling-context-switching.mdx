@@ -126,7 +126,7 @@ Each TCB stores the following:
 | State | Which list the task belongs to (Ready, Blocked, Suspended) |
 | Task name | A string identifier used for debugging and trace output |
 | Stack base | The starting address of the allocated stack memory |
-| Stack high water mark | The smallest amount of remaining stack space ever recorded |
+| Base priority | The priority the task was created with, so it can return to it after priority inheritance |
 | Event list item | Links the task into event wait lists (queues, semaphores) |
 | Notification value | A 32-bit value for lightweight task notifications |
 
@@ -1025,28 +1025,186 @@ clean:
 When a device does several things at once, the sensor read must not wait its turn. Give the sampling task a priority high enough that it preempts housekeeping and runs on time, so the timestamps are honest and a fast event is not missed while the CPU redraws a screen. Check it by toggling a spare pin at each sample and watching the spacing on a logic analyser while the device is busy with Wi-Fi. The [machine condition monitor](/build/machine-condition-monitor/) build relies on exactly this, sampling vibration on time while it reports.
 :::
 
-## Experiments
+## Exercises
 
 <InArticleAd />
 
 
-<CardGrid>
-<Card title="Experiment 1: Add a Status Logger Task" icon="pencil">
-Create another task at priority 1 that prints the current light state to the serial port every 500 ms. It shares priority 1 with the light cycle task, but the timestamps will show no time slicing, because both tasks are Blocked almost all the time. To see the 1 ms slices, make both tasks calculate for a few hundred milliseconds without blocking, so that both are Ready together.
-</Card>
+The exercises stay on the STM32F103 at 72 MHz (Cortex-M3, no floating-point unit) with FreeRTOS, except where an ESP32 is named. Stack sizes in `xTaskCreate` are in words of 4 bytes on the STM32 and in bytes on the ESP32.
 
-<Card title="Experiment 2: Swap Priorities" icon="pencil">
-Change the emergency task to priority 1 and the light cycle task to priority 3, then press the emergency button. With the code as written the override still starts almost at once: the light cycle task is Blocked in `vTaskDelay()` nearly all the time, and a Blocked task delays nobody. So this code cannot show the cost of a wrong priority. To see it, the priority 3 task must keep the CPU: replace one of its delays with a calculation of about 2 seconds that never blocks, and hold the button during it. Nothing happens until the calculation ends, because neither the button poll task nor the emergency task can get the CPU.
-</Card>
+### Exercise 1: A stack for the speed controller
 
-<Card title="Experiment 3: Disable Preemption" icon="pencil">
-Set `configUSE_PREEMPTION` to 0 in `FreeRTOSConfig.h` and rebuild. Now the scheduler switches tasks only when the running task blocks (calls `vTaskDelay`, `xTaskNotifyWait`, and so on). Press the emergency button during a 3-second green delay. The emergency task still responds, because `vTaskDelay` is a blocking call. Then replace that delay with a busy-wait loop (a loop that only counts) and press again: no other task runs until the loop ends.
-</Card>
+A conveyor speed controller runs as one task. It calls a PID function, and each pass logs the result through `snprintf`. You build with `-fstack-usage`, and GCC writes the stack use of each function into `.su` files.
 
-<Card title="Experiment 4: Monitor Stack Usage" icon="pencil">
-Add `uxTaskGetStackHighWaterMark(NULL)` calls inside each task and print the results. Reduce the light cycle task's stack from 256 words to 128 words, then to 64 words. Watch the high water mark shrink until the stack overflow hook fires.
-</Card>
-</CardGrid>
+```text title="Exercise 1: the deepest call chain"
+ vSpeedTask       40 B
+  └ pid_update    56 B
+     └ log_sample  96 B
+        └ snprintf 312 B
+ + interrupt frame 32 B (8 words)
+ + R4 to R11 at a switch 32 B
+```
+
+**Given:**
+- Stack use from the `.su` files: `vSpeedTask` 40 B, `pid_update` 56 B, `log_sample` 96 B, `snprintf` 312 B (the deepest chain)
+- An interrupt pushes 8 registers (32 B) on the task's stack; the interrupt handler itself runs on the main stack (MSP)
+- A context switch saves R4 to R11 (32 B) on the task's stack
+- Rule: add 30 percent, then round up to a multiple of 8 words
+
+**Find:** the worst stack use in bytes and words, the stack size to pass to `xTaskCreate`, and by how much the default of 128 words is too small.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Function frames.** $40 + 56 + 96 + 312 = 504$ B, when `snprintf` is running at the bottom of the chain. ✅
+
+2. **Context.** The worst moment is an interrupt inside `snprintf` that also causes a switch: $32 + 32 = 64$ B more. Total $504 + 64 = 568$ B $= 142$ words. ✅
+
+3. **Margin.** $142 \times 1.3 = 184.6$ words, rounded up to a multiple of 8: 192 words (768 B). ✅
+
+   ```c
+   xTaskCreate(vSpeedTask, "Speed", 192, NULL, 3, &xSpeedHandle);
+   ```
+
+4. **The default.** 128 words are 512 B, and the chain needs 568 B: 56 B too few. The task writes past the end of its stack only when `log_sample` runs and an interrupt arrives in it, so the fault is rare and looks random. ✅
+
+5. **Check on the bench.** After an hour of running, `uxTaskGetStackHighWaterMark(xSpeedHandle)` should report about $192 - 142 = 50$ words free. A smaller number means a path the `.su` files did not show, such as a call through a function pointer. ✅
+
+6. **Answer and check.** <span data-check="568" data-unit="B" data-tol="0.5" data-label="Worst stack use" /> <span data-check="192" data-unit="words" data-tol="0.5" data-label="Stack size for xTaskCreate" /> <span data-check="56" data-unit="B" data-tol="0.5" data-label="Shortfall of 128 words" /> Most of the stack is `snprintf`: logging a number with your own small integer formatter would save about 300 B in this task. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: Delays on a 100 Hz tick
+
+A dosing pump controller is moved to an ESP32. ESP-IDF runs FreeRTOS at 100 Hz by default, and `pdMS_TO_TICKS()` divides with integers, so it rounds down. The code has three delays: a 1 ms wait between valve steps, a 15 ms settle time and a 25 ms motor ramp step.
+
+```text title="Exercise 2: vTaskDelay(2) at 100 Hz"
+ tick   0     10    20    30 ms
+        ├─────┼─────┼─────┤
+ call      ▲ at 4 ms
+ wake              ▲ at 20 ms: 16 ms
+```
+
+**Given:**
+- `pdMS_TO_TICKS(ms)` = ms × `configTICK_RATE_HZ` / 1000, integer division
+- `vTaskDelay(n)` wakes at the $n$-th tick after the call, so the real delay is between $n - 1$ and $n$ tick periods
+- The tick interrupt costs 4 µs of CPU each time
+
+**Find:** for 1 ms, 15 ms and 25 ms at 100 Hz, the ticks and the shortest and longest real delay; the same at 1000 Hz; and the CPU share of the tick interrupt at both rates.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **At 100 Hz.** One tick is 10 ms. 1 ms: $1 \times 100 / 1000 = 0$ ticks, and `vTaskDelay(0)` only yields: no delay at all. 15 ms: 1 tick, a real delay of 0 to 10 ms. 25 ms: 2 ticks, 10 to 20 ms. ✅
+
+2. **At 1000 Hz.** 1 ms: 1 tick, 0 to 1 ms. 15 ms: 15 ticks, 14 to 15 ms. 25 ms: 25 ticks, 24 to 25 ms. ✅
+
+3. **Tick cost.** 100 ticks a second $\times$ 4 µs = 0.4 ms a second, 0.04 percent. At 1000 Hz, 0.4 percent: still small, and the price of 1 ms resolution. ✅
+
+4. **The fix.** Set `CONFIG_FREERTOS_HZ=1000` in menuconfig, and for a delay that must be at least its value, add one tick:
+
+   ```c
+   #define DELAY_AT_LEAST_MS(ms)  vTaskDelay(pdMS_TO_TICKS(ms) + 1)
+   ```
+   For a step under one tick, wait in a hardware timer or `esp_rom_delay_us()`, not in a task delay. ✅
+
+5. **Answer and check.** <span data-check="0" data-unit="ticks" data-tol="0.5" data-label="Ticks for 1 ms at 100 Hz" /> <span data-check="10" data-unit="ms" data-tol="0.5" data-label="Shortest real delay for 25 ms at 100 Hz" /> <span data-check="20" data-unit="ms" data-tol="0.5" data-label="Longest real delay for 25 ms at 100 Hz" /> <span data-check="0.4" data-unit="%" data-tol="0.02" data-label="Tick cost at 1000 Hz" /> A "25 ms" delay at 100 Hz can end after only 10 ms, less than half of what the code asks for. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: Two busy tasks at one priority
+
+A vibration monitor on a gearbox computes an FFT of each new block of samples (120 ms of CPU). After an update it must also check the CRC of a new firmware image (80 ms of CPU). Both tasks run at priority 1, neither blocks while it works, and the FFT task becomes ready first.
+
+```text title="Exercise 3: time slicing, first 6 ms"
+ tick  0  1  2  3  4  5  6 ms
+       ├──┼──┼──┼──┼──┼──┤
+ FFT   ███   ███   ███
+ CRC      ███   ███   ███
+```
+
+**Given:**
+- Tick 1 ms, `configUSE_TIME_SLICING` 1: each tick the CPU goes to the other ready task of the same priority
+- One context switch costs 8 µs
+
+**Find:** when each task finishes with time slicing, when each finishes with time slicing off, and the CPU share lost to switching while both run.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **With time slicing.** The two tasks take turns of 1 ms. The CRC task gets its 80th slice in the 160th millisecond: it finishes at 160 ms. The FFT has $120 - 80 = 40$ ms left and runs alone: it finishes at 200 ms. ✅
+
+2. **Without time slicing.** The FFT keeps the CPU until it is done at 120 ms, then the CRC runs from 120 to 200 ms. ✅
+
+3. **Switching cost.** 1000 switches a second $\times$ 8 µs = 8 ms a second, 0.8 percent of the CPU, for no useful work. ✅
+
+4. **What it means.** Time slicing does not make the work finish sooner: the last result comes at 200 ms both ways, and the mean finish time is 180 ms with slicing against 160 ms without. It makes the two tasks progress together. When one result is urgent, give that task a higher priority instead. ✅
+
+5. **Answer and check.** <span data-check="160" data-unit="ms" data-tol="1" data-label="CRC finish, time slicing on" /> <span data-check="200" data-unit="ms" data-tol="1" data-label="FFT finish, time slicing on" /> <span data-check="120" data-unit="ms" data-tol="1" data-label="FFT finish, time slicing off" /> <span data-check="0.8" data-unit="%" data-tol="0.05" data-label="CPU lost to switching" /> If either task called `vTaskDelay` or waited on a queue, it would leave the Ready list and no slicing would happen at all. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: How fast is the emergency override?
+
+In the traffic light controller, the button poll task (priority 1) reads the emergency button every 50 ms and notifies the emergency task (priority 3). You measure the time from the press to the first red flash.
+
+```text title="Exercise 4: a press just after a poll"
+ poll  ▼              ▼
+ time  0             50 ms
+       ├──────────────┤
+ press  ▲ at 0.1 ms
+ seen                 ▲ at 50 ms
+```
+
+**Given:**
+- Poll period 50 ms; the poll and the notify take 15 µs; a context switch takes 8 µs
+- Variant A: the code as written
+- Variant B: the experiment with swapped priorities: emergency task at priority 1, light cycle task at priority 3 with a 2 s calculation that never blocks
+- Variant C: the button on an EXTI interrupt; the interrupt routine calls `vTaskNotifyGiveFromISR()` and `portYIELD_FROM_ISR()`; interrupt entry 12 cycles, routine 2 µs
+
+**Find:** the worst-case and mean delay for variant A, the worst case for variant B, and the delay for variant C.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Variant A, worst case.** A press just after a poll waits a whole period: about 50 ms (plus 15 µs and one switch). The mean, for presses at random moments, is half a period: 25 ms. ✅
+
+2. **Variant B.** The light cycle task at priority 3 keeps the CPU for 2 s. The poll task (priority 1) cannot run, so the press is not even seen: worst case $2000 + 50 = 2050$ ms. ✅
+
+3. **Variant C.** $12 / 72\ \text{MHz} = 0.17$ µs to enter, 2 µs in the routine, 8 µs for the switch: about 10.2 µs, about 5,000 times faster than polling. ✅
+
+4. **Variant C in code.**
+
+   ```c
+   void EXTI1_IRQHandler(void)
+   {
+       BaseType_t xWoken = pdFALSE;
+       EXTI->PR = EXTI_PR_PR1;                       /* clear the flag */
+       vTaskNotifyGiveFromISR(xEmergencyHandle, &xWoken);
+       portYIELD_FROM_ISR(xWoken);
+   }
+   ```
+   Set the EXTI1 priority number to 5 or higher (less urgent) so that it may call FreeRTOS. ✅
+
+5. **Answer and check.** <span data-check="50" data-unit="ms" data-tol="0.5" data-label="Variant A, worst case" /> <span data-check="25" data-unit="ms" data-tol="0.5" data-label="Variant A, mean" /> <span data-check="2050" data-unit="ms" data-tol="1" data-label="Variant B, worst case" /> <span data-check="10.2" data-unit="µs" data-tol="0.2" data-label="Variant C" /> A real button bounces, so variant C also needs the debounce timer from the lesson on software timers; the 10 µs is the time to the first edge. ✅
+
+</Steps>
+
+</details>
 
 <RtosProgrammingComments />
 
