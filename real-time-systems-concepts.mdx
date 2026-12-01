@@ -430,17 +430,13 @@ Each task you add takes CPU time from the others, and at some load a deadline wi
 
 Give the highest priority to the task with the shortest period. This is the rate-monotonic priority assignment. For independent periodic tasks with fixed priorities and preemption, no other fixed assignment does better.
 
-```text
-  Rate-Monotonic Priority Assignment
-  ───────────────────────────────────
-  Shortest period  ──►  Highest priority
+Shortest period, highest priority:
 
-  Task       Period    Priority
-  ─────────  ──────    ────────
-  Toggle LED   1 ms    3 (highest)
-  Read sensor  5 ms    2
-  Send report 20 ms    1 (lowest)
-```
+| Task | Period | Priority |
+|---|---|---|
+| Toggle LED | 1 ms | 3 (highest) |
+| Read sensor | 5 ms | 2 |
+| Send report | 20 ms | 1 (lowest) |
 
 ### The Utilization Bound Test
 
