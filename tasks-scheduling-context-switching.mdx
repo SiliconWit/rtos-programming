@@ -1051,7 +1051,7 @@ A conveyor speed controller runs as one task. It calls a PID function, and each 
 - A context switch saves R4 to R11 (32 B) on the task's stack
 - Rule: add 30 percent, then round up to a multiple of 8 words
 
-**Find:** the worst stack use in bytes and words, the stack size to pass to `xTaskCreate`, and by how much the default of 128 words is too small.
+**Find:** the worst stack use in bytes and words, the stack size to pass to `xTaskCreate`, and how the default of 128 words compares with the worst use.
 
 <details>
 <summary>**Solution**</summary>
